@@ -202,19 +202,24 @@ pub struct VerificationResult {
     /// Pinned images without a cosign signature (only checked with OSV checks enabled).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsigned: Vec<UnsignedDependency>,
+    /// `name@ref` of pinned dependencies whose OSV (or, in strict mode, signature)
+    /// check could not be completed. Verification cannot pass while this is non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// Whether strict mode was enabled, which makes unsigned images fail verification.
     #[serde(skip)]
     pub strict: bool,
 }
 
 impl VerificationResult {
-    /// Returns true if nothing is unpinned, compromised, vulnerable or non-vetted and,
-    /// in strict mode, no image is unsigned.
+    /// Returns true if nothing is unpinned, compromised, vulnerable, non-vetted or
+    /// unchecked and, in strict mode, no image is unsigned.
     pub fn is_success(&self) -> bool {
         self.unpinned.is_empty()
             && self.compromised.is_empty()
             && self.vulnerable.is_empty()
             && self.non_vetted.is_empty()
+            && self.unchecked.is_empty()
             && (!self.strict || self.unsigned.is_empty())
     }
 }

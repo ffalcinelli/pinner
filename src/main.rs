@@ -11,6 +11,12 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 use std::process::ExitCode;
 
+/// Exit status when `verify` finds dependencies that fail verification.
+const EXIT_VERIFICATION_FAILED: u8 = 1;
+/// Exit status for every other error (bad configuration, network or I/O failures),
+/// so CI can tell "the workflows are not pinned" from "pinner could not run".
+const EXIT_ERROR: u8 = 2;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -22,7 +28,7 @@ async fn main() -> ExitCode {
                 "{} Fix the configuration file or PINNER_* environment variable named above.",
                 "hint:".blue()
             );
-            return ExitCode::FAILURE;
+            return ExitCode::from(EXIT_ERROR);
         }
     };
     let cli = config.clone().merge_with_cli(cli);
@@ -32,13 +38,14 @@ async fn main() -> ExitCode {
         let pinner_error = e.root_cause().downcast_ref::<PinnerError>();
 
         // Verification failures have already printed their details.
-        if !matches!(pinner_error, Some(PinnerError::VerificationFailed(_))) {
-            eprintln!("{} {:#}", "error:".red().bold(), e);
-            if let Some(hint) = pinner_error.and_then(|pe| error_hint(pe, implicit_workflows)) {
-                eprintln!("{} {}", "hint:".blue(), hint);
-            }
+        if matches!(pinner_error, Some(PinnerError::VerificationFailed(_))) {
+            return ExitCode::from(EXIT_VERIFICATION_FAILED);
         }
-        return ExitCode::FAILURE;
+        eprintln!("{} {:#}", "error:".red().bold(), e);
+        if let Some(hint) = pinner_error.and_then(|pe| error_hint(pe, implicit_workflows)) {
+            eprintln!("{} {}", "hint:".blue(), hint);
+        }
+        return ExitCode::from(EXIT_ERROR);
     }
     ExitCode::SUCCESS
 }

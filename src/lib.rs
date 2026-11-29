@@ -114,6 +114,13 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
     };
     let vetted = references(&config.vetted);
     let compromised = references(&config.compromised);
+    for entry in vetted.iter().filter(|e| !is_vettable_entry(e)) {
+        tracing::warn!(
+            "Ignoring vetted entry `{}`: vetting applies to a reviewed hash, so use `name@hash` \
+             (a bare name no longer vets every hash of a dependency)",
+            entry
+        );
+    }
 
     let formatter = Formatter::new(
         cli.format.clone(),
@@ -171,7 +178,8 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
             }
             if !result.is_success() {
                 return Err(PinnerError::VerificationFailed(
-                    "Some actions are not pinned to a SHA, are compromised, or are not vetted"
+                    "Some dependencies are not pinned, are compromised or vulnerable, are not \
+                     vetted, or could not be checked"
                         .into(),
                 ));
             }
@@ -198,6 +206,15 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
     }
 
     Ok(())
+}
+
+/// Returns true if a `vetted` entry names a hash: a bare hash or `name@hash`.
+fn is_vettable_entry(entry: &str) -> bool {
+    let entry = entry.trim();
+    crate::core::is_hash_ref(entry)
+        || entry
+            .rsplit_once('@')
+            .is_some_and(|(_, h)| crate::core::is_hash_ref(h))
 }
 
 /// Builds the disk-cache namespace from the configured provider URLs, so cached

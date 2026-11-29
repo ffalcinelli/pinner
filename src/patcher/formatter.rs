@@ -74,33 +74,57 @@ impl Formatter {
 
     /// Helper to check security status of a hash.
     pub fn check_hash_security(&self, action: &str, hash: &str) -> HashSecurityStatus {
+        self.check_ref_security(action, None, hash)
+    }
+
+    /// Checks a pinned reference against the `compromised` and `vetted` lists.
+    ///
+    /// An entry matches the bare hash or `name@hash` (with or without `docker://` and
+    /// the `sha256:` prefix); for `name:tag@digest` images, `name:tag@digest` matches
+    /// too. A bare name in `compromised` flags every hash of that dependency, but a
+    /// bare name in `vetted` vets nothing: vetting applies to reviewed hashes only.
+    pub fn check_ref_security(
+        &self,
+        action: &str,
+        image_tag: Option<&str>,
+        hash: &str,
+    ) -> HashSecurityStatus {
         let clean_action = action.trim_start_matches("docker://");
         let hash_bare = hash.strip_prefix("sha256:").unwrap_or(hash);
-        let full_ref_with_at = format!("{}@{}", action, hash);
-        let full_ref_bare_action = format!("{}@{}", clean_action, hash);
-        let full_ref_with_docker = format!("docker://{}@{}", clean_action, hash);
-        let full_ref_hash_bare = format!("{}@{}", action, hash_bare);
-        let full_ref_bare_all = format!("{}@{}", clean_action, hash_bare);
+        let names: Vec<String> = [
+            Some(clean_action.to_string()),
+            image_tag.map(|t| format!("{}:{}", clean_action, t)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let is_match = |list: &[String]| {
-            list.iter().any(|item| {
-                let item_trimmed = item.trim();
-                let item_bare = item_trimmed.strip_prefix("sha256:").unwrap_or(item_trimmed);
-                item_trimmed == hash
-                    || item_bare == hash_bare
-                    || item_trimmed == action
-                    || item_trimmed == clean_action
-                    || item_trimmed == full_ref_with_at
-                    || item_trimmed == full_ref_bare_action
-                    || item_trimmed == full_ref_with_docker
-                    || item_trimmed == full_ref_hash_bare
-                    || item_trimmed == full_ref_bare_all
-            })
+        let matches_ref = |item: &str| {
+            let item = item.trim().trim_start_matches("docker://");
+            let item_bare = item.strip_prefix("sha256:").unwrap_or(item);
+            if item == hash || item_bare == hash_bare {
+                return true;
+            }
+            match item.rsplit_once('@') {
+                Some((name, h)) => {
+                    let h = h.strip_prefix("sha256:").unwrap_or(h);
+                    h == hash_bare && names.iter().any(|n| n == name)
+                }
+                None => false,
+            }
+        };
+        let names_dependency = |item: &str| {
+            let item = item.trim().trim_start_matches("docker://");
+            item == clean_action
         };
 
-        if is_match(&self.compromised) {
+        if self
+            .compromised
+            .iter()
+            .any(|i| matches_ref(i) || names_dependency(i))
+        {
             HashSecurityStatus::Compromised
-        } else if is_match(&self.vetted) {
+        } else if self.vetted.iter().any(|i| matches_ref(i)) {
             HashSecurityStatus::Vetted
         } else {
             HashSecurityStatus::NotChecked
@@ -252,6 +276,57 @@ mod tests {
         assert!(diff.contains("v2"));
         assert!(diff.contains("hash"));
         assert!(diff.contains("[? not checked]"));
+    }
+
+    #[test]
+    fn test_name_only_entries_flag_but_never_vet() {
+        let formatter = Formatter::new(
+            OutputFormat::Text,
+            false,
+            vec!["actions/checkout".to_string()],
+            vec!["evil/action".to_string()],
+            true,
+        );
+        // A vetted name alone does not vet arbitrary hashes...
+        assert_eq!(
+            formatter.check_hash_security("actions/checkout", "any_hash"),
+            HashSecurityStatus::NotChecked
+        );
+        // ...but a compromised name flags every hash of that dependency.
+        assert_eq!(
+            formatter.check_hash_security("evil/action", "any_hash"),
+            HashSecurityStatus::Compromised
+        );
+    }
+
+    #[test]
+    fn test_check_ref_security_matches_tagged_image_entries() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let formatter = Formatter::new(
+            OutputFormat::Text,
+            false,
+            vec![format!("alpine:3.20@{}", digest)],
+            vec![],
+            true,
+        );
+        assert_eq!(
+            formatter.check_ref_security("alpine", Some("3.20"), &digest),
+            HashSecurityStatus::Vetted
+        );
+        assert_eq!(
+            formatter.check_ref_security("docker://alpine", Some("3.20"), &digest),
+            HashSecurityStatus::Vetted
+        );
+        // The entry names a different tag than the one in the file.
+        assert_eq!(
+            formatter.check_ref_security("alpine", Some("3.19"), &digest),
+            HashSecurityStatus::NotChecked
+        );
+        // Another image with the same digest is not vetted by this entry.
+        assert_eq!(
+            formatter.check_ref_security("busybox", None, &digest),
+            HashSecurityStatus::NotChecked
+        );
     }
 
     #[test]

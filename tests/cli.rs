@@ -31,8 +31,9 @@ fn test_cli_verify_failure() {
     cmd.arg("--workflows")
         .arg(wf.to_str().unwrap())
         .arg("verify");
+    // Exit status 1: the workflows fail verification.
     cmd.assert()
-        .failure()
+        .code(1)
         .stderr(predicate::str::contains("Verification failed"));
 }
 
@@ -113,8 +114,9 @@ fn test_cli_unhandled_error_styling() {
     // Note that colored output might include ANSI escape codes, or it might be stripped
     // by assert_cmd depending on the environment. We check for the presence of the
     // lowercase "error:" and "hint:" prefixes and the messages.
+    // Exit status 2: pinner itself could not run.
     cmd.assert()
-        .failure()
+        .code(2)
         .stderr(predicate::str::contains("error:"))
         .stderr(predicate::str::contains(
             "Path not found: non_existent_directory_for_test",
