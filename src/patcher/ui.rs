@@ -21,6 +21,13 @@ pub trait UserInterface: Send + Sync {
     fn report_success(&self, path: &Path);
     /// Reports that a file was skipped (user declined confirmation).
     fn report_skipped(&self, path: &Path);
+    /// Asks the user to pick items from a list (all preselected) and returns the
+    /// indexes chosen. Errors when no answer can be obtained.
+    fn select_items(
+        &self,
+        prompt: &str,
+        items: &[String],
+    ) -> Result<Vec<usize>, crate::error::PinnerError>;
     /// Interactively prompts the user to select which upgrades to apply.
     fn prompt_upgrade(
         &self,
@@ -66,6 +73,28 @@ impl UserInterface for ConsoleUi {
 
     fn auto_confirm(&self) -> bool {
         self.yes
+    }
+
+    fn select_items(
+        &self,
+        prompt: &str,
+        items: &[String],
+    ) -> Result<Vec<usize>, crate::error::PinnerError> {
+        if self.yes {
+            return Ok((0..items.len()).collect());
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(crate::error::PinnerError::Prompt(format!(
+                "cannot ask \"{}\" without a terminal",
+                prompt
+            )));
+        }
+        dialoguer::MultiSelect::new()
+            .with_prompt(prompt)
+            .items(items)
+            .defaults(&vec![true; items.len()])
+            .interact()
+            .map_err(|e| crate::error::PinnerError::Prompt(e.to_string()))
     }
 
     fn report_success(&self, _path: &Path) {
@@ -140,6 +169,18 @@ impl UserInterface for TestUi {
 
     fn auto_confirm(&self) -> bool {
         self.response
+    }
+
+    fn select_items(
+        &self,
+        _prompt: &str,
+        items: &[String],
+    ) -> Result<Vec<usize>, crate::error::PinnerError> {
+        Ok(if self.response {
+            (0..items.len()).collect()
+        } else {
+            Vec::new()
+        })
     }
 
     fn report_success(&self, _path: &Path) {}

@@ -1,7 +1,8 @@
+use crate::config::SecurityEntry;
 use crate::core::{is_git_sha, is_hash_ref, is_oci_digest, DependencyRef, UpdateResult};
 use crate::error::PinnerError;
 use crate::patcher::formatter::HashSecurityStatus;
-use crate::pipeline::init::{init_project, init_project_with_selection};
+use crate::pipeline::init::{init_project_with_options, SetupOptions};
 use crate::pipeline::Pipeline;
 use crate::resolver::OsvVerdict;
 use colored::Colorize;
@@ -35,17 +36,25 @@ struct ScanEntry {
 
 impl Pipeline {
     /// Scans workflows and queries OSV to identify compromised dependencies.
+    ///
+    /// Clean references can be added to `vetted` and compromised ones to
+    /// `compromised` in `.pinner.toml` (all of them with `yes`). With `--dry-run`
+    /// nothing is written. Returns [`PinnerError::VerificationFailed`] when any
+    /// compromised dependency was found, after updating the configuration.
     pub async fn scan(&self, paths: &[PathBuf], yes: bool) -> Result<(), PinnerError> {
-        if !std::path::Path::new(".pinner.toml").exists() {
-            println!(
+        let dry_run = self.patcher.dry_run;
+        let quiet = self.patcher.formatter.quiet;
+        macro_rules! say {
+            ($($arg:tt)*) => { if !quiet { println!($($arg)*) } };
+        }
+
+        let config_file = existing_config_file();
+        if config_file.is_none() {
+            say!(
                 "{} No .pinner.toml configuration found. Initializing project configuration...",
                 "ℹ".blue().bold()
             );
-            if yes {
-                init_project_with_selection(1)?;
-            } else {
-                init_project()?;
-            }
+            init_project_with_options(SetupOptions { yes, dry_run })?;
         }
 
         let (tasks, _) = self.scanner.collect_tasks(paths).await?;
@@ -76,11 +85,11 @@ impl Pipeline {
         }
 
         if results.is_empty() {
-            println!("{}", "✔ No dependencies found to scan.".green().bold());
+            say!("{}", "✔ No dependencies found to scan.".green().bold());
             return Ok(());
         }
 
-        println!("{}", "Scanning dependencies with OSV database...".cyan());
+        say!("{}", "Scanning dependencies with OSV database...".cyan());
 
         let concurrency = self.resolver.concurrency.max(1);
 
@@ -150,59 +159,63 @@ impl Pipeline {
                 Ok((ScanVerdict::Vulnerable, entry)) => vulnerable_deps.push(entry),
                 Ok((ScanVerdict::Compromised, entry)) => compromised_deps.push(entry),
                 Ok((ScanVerdict::Unsigned, entry)) => unsigned_deps.push(entry),
-                Err(warning) => eprintln!("{} {}", "warning:".yellow().bold(), warning),
+                Err(warning) => {
+                    if !quiet {
+                        eprintln!("{} {}", "warning:".yellow().bold(), warning)
+                    }
+                }
             }
         }
 
-        println!("\n{}", "=== Pinner Security Scan Report ===".bold().cyan());
+        say!("\n{}", "=== Pinner Security Scan Report ===".bold().cyan());
 
         if !compromised_deps.is_empty() {
-            println!(
+            say!(
                 "\n{}",
                 "✗ Compromised Dependencies (Supply Chain Attacks):"
                     .red()
                     .bold()
             );
             for e in &compromised_deps {
-                println!(
+                say!(
                     "  {}@{} is COMPROMISED! (Upgrade candidate: {})",
                     e.action.yellow(),
                     e.sha.cyan(),
                     e.candidate.magenta()
                 );
                 for (id, summary) in &e.advisories {
-                    println!("    - {}: {}", id.red(), summary);
+                    say!("    - {}: {}", id.red(), summary);
                 }
             }
         }
 
         if !vulnerable_deps.is_empty() {
-            println!(
+            say!(
                 "\n{}",
                 "⚠ Vulnerable Dependencies (Standard CVEs):".yellow().bold()
             );
             for e in &vulnerable_deps {
-                println!(
+                say!(
                     "  {}@{} has known vulnerabilities: (Upgrade candidate: {})",
                     e.action.yellow(),
                     e.sha.cyan(),
                     e.candidate.magenta()
                 );
                 for (id, summary) in &e.advisories {
-                    println!("    - {}: {}", id.magenta(), summary);
+                    say!("    - {}: {}", id.magenta(), summary);
                 }
             }
         }
 
         if !unsigned_deps.is_empty() {
-            println!(
+            say!(
                 "\n{}",
                 "⚠ Unsigned Images (no cosign signature, provenance not verifiable):"
                     .yellow()
                     .bold()
             );
             for e in &unsigned_deps {
-                println!(
+                say!(
                     "  {}@{} (Upgrade candidate: {})",
                     e.action.yellow(),
                     e.sha.cyan(),
@@ -212,9 +225,9 @@ impl Pipeline {
         }
 
         if !clean_deps.is_empty() {
-            println!("\n{}", "✔ Clean Dependencies:".green().bold());
+            say!("\n{}", "✔ Clean Dependencies:".green().bold());
             for e in &clean_deps {
-                println!(
+                say!(
                     "  {}@{} (Upgrade candidate: {})",
                     e.action.yellow(),
                     e.sha.cyan(),
@@ -227,163 +240,102 @@ impl Pipeline {
         let combined_vetted = &self.patcher.formatter.vetted;
         let combined_compromised = &self.patcher.formatter.compromised;
 
-        let mut clean_to_vet = Vec::new();
-        if !clean_deps.is_empty() {
-            // Filter out dependencies that are already in combined_vetted
-            let new_clean_deps: Vec<_> = clean_deps
-                .into_iter()
+        let compromised_count = compromised_deps.len();
+        let new_entries = |deps: Vec<ScanEntry>, listed: &[String]| -> Vec<ScanEntry> {
+            deps.into_iter()
                 .filter(|d| {
                     let full_ref = format!("{}@{}", d.action, d.sha);
-                    !combined_vetted
-                        .iter()
-                        .any(|e| *e == full_ref || *e == d.sha)
+                    !listed.iter().any(|e| *e == full_ref || *e == d.sha)
                 })
-                .collect();
-
-            if !new_clean_deps.is_empty() {
-                if yes {
-                    clean_to_vet = new_clean_deps
-                        .into_iter()
-                        .map(|d| (d.action, d.sha, d.tag))
-                        .collect();
-                } else {
-                    let items: Vec<String> = new_clean_deps
-                        .iter()
-                        .map(|d| format!("{}@{}", d.action, d.sha))
-                        .collect();
-                    let chosen = dialoguer::MultiSelect::new()
-                        .with_prompt(
-                            "Select clean dependencies to add to the vetted whitelist in .pinner.toml",
-                        )
-                        .items(&items)
-                        .defaults(&vec![true; items.len()])
-                        .interact()
-                        .unwrap_or_default();
-
-                    clean_to_vet = new_clean_deps
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(idx, _)| chosen.contains(idx))
-                        .map(|(_, d)| (d.action, d.sha, d.tag))
-                        .collect();
-                }
-            }
-        }
-
-        let mut compromised_to_blacklist = Vec::new();
-        if !compromised_deps.is_empty() {
-            // Filter out dependencies that are already in combined_compromised
-            let new_compromised_deps: Vec<_> = compromised_deps
-                .into_iter()
-                .filter(|d| {
-                    let full_ref = format!("{}@{}", d.action, d.sha);
-                    !combined_compromised
-                        .iter()
-                        .any(|e| *e == full_ref || *e == d.sha)
-                })
-                .collect();
-
-            if !new_compromised_deps.is_empty() {
-                if yes {
-                    compromised_to_blacklist = new_compromised_deps
-                        .into_iter()
-                        .map(|d| (d.action, d.sha, d.tag))
-                        .collect();
-                } else {
-                    let items: Vec<String> = new_compromised_deps
-                        .iter()
-                        .map(|d| format!("{}@{}", d.action, d.sha))
-                        .collect();
-                    let chosen = dialoguer::MultiSelect::new()
-                        .with_prompt("Select compromised dependencies to add to the compromised blacklist in .pinner.toml")
-                        .items(&items)
-                        .defaults(&vec![true; items.len()])
-                        .interact()
-                        .unwrap_or_default();
-
-                    compromised_to_blacklist = new_compromised_deps
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(idx, _)| chosen.contains(idx))
-                        .map(|(_, d)| (d.action, d.sha, d.tag))
-                        .collect();
-                }
-            }
-        }
+                .collect()
+        };
+        let clean_to_vet = self.choose(
+            yes,
+            "Select clean dependencies to add to the vetted whitelist in .pinner.toml",
+            new_entries(clean_deps, combined_vetted),
+        )?;
+        let compromised_to_blacklist = self.choose(
+            yes,
+            "Select compromised dependencies to add to the compromised blacklist in .pinner.toml",
+            new_entries(compromised_deps, combined_compromised),
+        )?;
 
         if !clean_to_vet.is_empty() || !compromised_to_blacklist.is_empty() {
-            let mut config = if std::path::Path::new(".pinner.toml").exists() {
-                let content = std::fs::read_to_string(".pinner.toml")?;
-                toml::from_str::<crate::config::Config>(&content).map_err(|e| {
-                    crate::error::PinnerError::Config(format!(
-                        "Failed to parse .pinner.toml: {}",
-                        e
-                    ))
-                })?
-            } else {
-                crate::config::Config::default()
-            };
-
-            let mut vetted_list = config.vetted.unwrap_or_default();
-            let mut compromised_list = config.compromised.unwrap_or_default();
-
             // RFC 3339 in UTC with whole-second precision, e.g. `2026-01-01T00:00:00Z`.
             let now_ts = jiff::Timestamp::now()
                 .strftime("%Y-%m-%dT%H:%M:%SZ")
                 .to_string();
-
-            for (action, sha, tag) in clean_to_vet {
-                let full_ref = format!("{}@{}", action, sha);
-                if !vetted_list
-                    .iter()
-                    .any(|e| e.reference == full_ref || e.reference == sha)
-                {
-                    vetted_list.push(crate::config::SecurityEntry {
-                        reference: full_ref,
-                        tag,
+            let to_entries = |deps: Vec<ScanEntry>| -> Vec<SecurityEntry> {
+                deps.into_iter()
+                    .map(|d| SecurityEntry {
+                        reference: format!("{}@{}", d.action, d.sha),
+                        tag: d.tag,
                         timestamp: Some(now_ts.clone()),
-                    });
+                    })
+                    .collect()
+            };
+            let vetted = to_entries(clean_to_vet);
+            let compromised = to_entries(compromised_to_blacklist);
+
+            match existing_config_file() {
+                _ if dry_run => {
+                    say!(
+                        "\n{} Would update .pinner.toml (dry run):",
+                        "ℹ".blue().bold()
+                    );
+                    print_entries(quiet, &vetted, &compromised);
+                }
+                Some(path) if path != ".pinner.toml" => {
+                    // YAML configuration is not rewritten; show what to add instead.
+                    say!(
+                        "\n{} Add these entries to {} to record the scan results:",
+                        "ℹ".blue().bold(),
+                        path
+                    );
+                    print_entries(quiet, &vetted, &compromised);
+                }
+                _ => {
+                    update_pinner_toml(&vetted, &compromised)?;
+                    say!("\n{} Updated .pinner.toml", "✔".green().bold());
                 }
             }
-
-            for (action, sha, tag) in compromised_to_blacklist {
-                let full_ref = format!("{}@{}", action, sha);
-                if !compromised_list
-                    .iter()
-                    .any(|e| e.reference == full_ref || e.reference == sha)
-                {
-                    compromised_list.push(crate::config::SecurityEntry {
-                        reference: full_ref,
-                        tag,
-                        timestamp: Some(now_ts.clone()),
-                    });
-                }
-            }
-
-            config.vetted = Some(vetted_list);
-            config.compromised = Some(compromised_list);
-
-            let toml_str = config.to_formatted_string()?;
-
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(".pinner.toml")?;
-            use std::io::Write;
-            file.write_all(toml_str.as_bytes())?;
-
-            println!("\n{} Updated .pinner.toml", "✔".green().bold());
         }
 
         if !vulnerable_deps.is_empty() {
-            println!("\n{}", "⚠ Note: Vulnerable dependencies with standard CVEs were detected. Review these carefully before manually vetting them.".yellow());
+            say!("\n{}", "⚠ Note: Vulnerable dependencies with standard CVEs were detected. Review these carefully before manually vetting them.".yellow());
         }
 
+        if compromised_count > 0 {
+            return Err(PinnerError::VerificationFailed(format!(
+                "{} compromised dependenc{} found",
+                compromised_count,
+                if compromised_count == 1 { "y" } else { "ies" }
+            )));
+        }
         Ok(())
+    }
+
+    /// Lets the user pick which entries to record (all of them with `yes`).
+    fn choose(
+        &self,
+        yes: bool,
+        prompt: &str,
+        entries: Vec<ScanEntry>,
+    ) -> Result<Vec<ScanEntry>, PinnerError> {
+        if entries.is_empty() || yes {
+            return Ok(entries);
+        }
+        let items: Vec<String> = entries
+            .iter()
+            .map(|d| format!("{}@{}", d.action, d.sha))
+            .collect();
+        let chosen = self.patcher.ui.select_items(prompt, &items)?;
+        Ok(entries
+            .into_iter()
+            .enumerate()
+            .filter(|(idx, _)| chosen.contains(idx))
+            .map(|(_, d)| d)
+            .collect())
     }
 
     /// Classifies one reference the same way `verify --check-osv` does: references in
@@ -459,6 +411,108 @@ impl Pipeline {
     }
 }
 
+/// Returns the project configuration file in use, if any.
+fn existing_config_file() -> Option<&'static str> {
+    [".pinner.toml", ".pinner.yaml", ".pinner.yml"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+}
+
+fn print_entries(quiet: bool, vetted: &[SecurityEntry], compromised: &[SecurityEntry]) {
+    if quiet {
+        return;
+    }
+    for (key, list) in [("vetted", vetted), ("compromised", compromised)] {
+        for e in list {
+            println!("  {} += {}", key, e.reference);
+        }
+    }
+}
+
+/// Appends entries to the `vetted` and `compromised` arrays of `.pinner.toml`.
+///
+/// The file is edited in place with `toml_edit`, so comments, key order and
+/// unrelated settings are kept. References already present are not added again.
+fn update_pinner_toml(
+    vetted: &[SecurityEntry],
+    compromised: &[SecurityEntry],
+) -> Result<(), PinnerError> {
+    let path = std::path::Path::new(".pinner.toml");
+    let content = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = content
+        .parse()
+        .map_err(|e| PinnerError::Config(format!("Failed to parse .pinner.toml: {}", e)))?;
+
+    append_entries(&mut doc, "vetted", vetted)?;
+    append_entries(&mut doc, "compromised", compromised)?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    use std::io::Write;
+    file.write_all(doc.to_string().as_bytes())?;
+    Ok(())
+}
+
+fn append_entries(
+    doc: &mut toml_edit::DocumentMut,
+    key: &str,
+    entries: &[SecurityEntry],
+) -> Result<(), PinnerError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let item = doc
+        .entry(key)
+        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+    let array = item
+        .as_array_mut()
+        .ok_or_else(|| PinnerError::Config(format!("`{}` in .pinner.toml is not an array", key)))?;
+    let existing: Vec<String> = array
+        .iter()
+        .filter_map(|v| match v {
+            toml_edit::Value::String(s) => Some(s.value().clone()),
+            toml_edit::Value::InlineTable(t) => t
+                .get("ref")
+                .or_else(|| t.get("reference"))
+                .and_then(|r| r.as_str())
+                .map(String::from),
+            _ => None,
+        })
+        .collect();
+
+    for entry in entries {
+        if existing.contains(&entry.reference) {
+            continue;
+        }
+        let mut table = toml_edit::InlineTable::new();
+        table.insert("ref", entry.reference.as_str().into());
+        if let Some(tag) = &entry.tag {
+            table.insert("tag", tag.as_str().into());
+        }
+        if let Some(ts) = &entry.timestamp {
+            table.insert("timestamp", ts.as_str().into());
+        }
+        let mut value = toml_edit::Value::InlineTable(table);
+        value.decor_mut().set_prefix("\n    ");
+        array.push_formatted(value);
+    }
+    if !array.trailing().as_str().is_some_and(|t| t.contains('\n')) {
+        array.set_trailing("\n");
+    }
+    array.set_trailing_comma(true);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     // use super::*;
@@ -473,6 +527,70 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::tempdir;
+
+    fn entry(reference: &str) -> crate::config::SecurityEntry {
+        crate::config::SecurityEntry {
+            reference: reference.to_string(),
+            tag: Some("v1".to_string()),
+            timestamp: None,
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_update_pinner_toml_keeps_comments_and_dedups() {
+        let dir = tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        let original = "# my settings\nconcurrency = 3 # keep me\n\nvetted = [\n    \"a/b@1111111111111111111111111111111111111111\",\n]\n";
+        fs::write(".pinner.toml", original).unwrap();
+
+        super::update_pinner_toml(
+            &[
+                entry("a/b@1111111111111111111111111111111111111111"),
+                entry("c/d@2222222222222222222222222222222222222222"),
+            ],
+            &[entry("evil/x@3333333333333333333333333333333333333333")],
+        )
+        .unwrap();
+
+        let content = fs::read_to_string(".pinner.toml").unwrap();
+        assert!(content.starts_with("# my settings\nconcurrency = 3 # keep me\n"));
+        assert_eq!(content.matches("a/b@1111").count(), 1, "{content}");
+        let config: crate::config::Config = toml::from_str(&content).unwrap();
+        assert_eq!(config.vetted.unwrap().len(), 2);
+        assert_eq!(
+            config.compromised.unwrap()[0].reference,
+            "evil/x@3333333333333333333333333333333333333333"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_pipeline_scan_dry_run_writes_nothing() {
+        let dir = tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        let f = dir.path().join("f.yml");
+        fs::write(&f, "").unwrap();
+
+        let resolver = Resolver::new(
+            Arc::new(MockRemoteProvider::new()),
+            Arc::new(MockRegistryProvider::new()),
+            Arc::new(OsvClient::new(None, false, Duration::from_secs(0))),
+            UpgradeStrategy::Latest,
+            1,
+        );
+        let patcher = Patcher::new(
+            Formatter::new(crate::cli::OutputFormat::Text, true, vec![], vec![], true),
+            Arc::new(crate::patcher::ui::TestUi { response: true }),
+            true,
+        );
+        Pipeline::new(Scanner::new(vec![]), resolver, patcher)
+            .scan(std::slice::from_ref(&f), true)
+            .await
+            .unwrap();
+        // Not even the initial .pinner.toml is created in a dry run.
+        assert!(!std::path::Path::new(".pinner.toml").exists());
+    }
 
     #[tokio::test]
     async fn test_pipeline_scan_no_deps() {
@@ -491,7 +609,6 @@ mod tests {
         );
         let ui = Arc::new(crate::patcher::ui::TestUi { response: true });
 
-        // Use dry_run=true as per memory instructions
         let patcher = Patcher::new(
             Formatter::new(crate::cli::OutputFormat::Text, false, vec![], vec![], true),
             ui,

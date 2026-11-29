@@ -455,7 +455,12 @@ mod tests {
         // Run scan with yes=true
         let _guard = TestCwdGuard::new(dir.path());
 
-        pipeline.scan(std::slice::from_ref(&f), true).await.unwrap();
+        // A compromised dependency makes scan fail, after the config is updated.
+        let err = pipeline
+            .scan(std::slice::from_ref(&f), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PinnerError::VerificationFailed(_)), "{err}");
 
         // Check that .pinner.toml was updated
         let toml_content = fs::read_to_string(".pinner.toml").unwrap();
@@ -864,10 +869,11 @@ vetted = [
             vec!["listed/d", "mal/b"]
         );
 
-        pipeline()
+        let err = pipeline()
             .scan(std::slice::from_ref(&f), true)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(err, PinnerError::VerificationFailed(_)), "{err}");
         let config: crate::config::Config =
             toml::from_str(&fs::read_to_string(".pinner.toml").unwrap()).unwrap();
         let refs = |l: Option<Vec<crate::config::SecurityEntry>>| {

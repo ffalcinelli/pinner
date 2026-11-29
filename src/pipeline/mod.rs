@@ -650,6 +650,9 @@ mod tests {
         fn auto_confirm(&self) -> bool {
             true
         }
+        fn select_items(&self, _prompt: &str, items: &[String]) -> Result<Vec<usize>, PinnerError> {
+            Ok((0..items.len()).collect())
+        }
         fn report_success(&self, _path: &std::path::Path) {}
         fn report_skipped(&self, _path: &std::path::Path) {}
         fn prompt_upgrade(
