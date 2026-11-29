@@ -1596,11 +1596,11 @@ mod tests {
     #[tokio::test]
     async fn test_unified_provider_error() {
         let unified = UnifiedProvider::new(UnifiedProviderConfig {
-            github_url: "http://invalid".into(),
-            bitbucket_url: "http://invalid".into(),
-            gitlab_url: "http://invalid".into(),
-            forgejo_url: "http://invalid".into(),
-            circleci_url: "http://invalid".into(),
+            github_url: "http://127.0.0.1:9".into(),
+            bitbucket_url: "http://127.0.0.1:9".into(),
+            gitlab_url: "http://127.0.0.1:9".into(),
+            forgejo_url: "http://127.0.0.1:9".into(),
+            circleci_url: "http://127.0.0.1:9".into(),
             ..Default::default()
         })
         .unwrap();

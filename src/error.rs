@@ -183,12 +183,12 @@ mod tests {
     #[tokio::test]
     async fn test_error_is_fatal_async() {
         let reqwest_err1 = reqwest::Client::new()
-            .get("https://invalid.domain.xyz.abc.123")
+            .get("http://127.0.0.1:9")
             .send()
             .await
             .unwrap_err();
         let reqwest_err2 = reqwest::Client::new()
-            .get("https://invalid.domain.xyz.abc.123")
+            .get("http://127.0.0.1:9")
             .send()
             .await
             .unwrap_err();

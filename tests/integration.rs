@@ -18,6 +18,7 @@ async fn test_full_pin_cycle() {
         .await;
 
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let workflows = dir.path().join(".github/workflows");
     fs::create_dir_all(&workflows).unwrap();
     let wf_path = workflows.join("ci.yml");
@@ -53,6 +54,7 @@ async fn test_full_pin_cycle() {
 async fn test_verify_command() {
     std::env::set_var("PINNER_NO_GLOBAL_CONFIG", "1");
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let workflows = dir.path().join(".github/workflows");
     fs::create_dir_all(&workflows).unwrap();
 
@@ -106,6 +108,7 @@ async fn test_verify_command() {
 async fn test_verify_false_positive() {
     std::env::set_var("PINNER_NO_GLOBAL_CONFIG", "1");
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let workflows = dir.path().join(".github/workflows");
     fs::create_dir_all(&workflows).unwrap();
 
@@ -164,6 +167,7 @@ async fn test_github_url_env() {
         .await;
 
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let f = dir.path().join("f.yml");
     fs::write(&f, "uses: o/r@v1").unwrap();
 
@@ -211,6 +215,7 @@ async fn test_upgrade_command() {
         .await;
 
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let wf = dir.path().join("ci.yml");
     fs::write(&wf, "uses: actions/checkout@v3").unwrap();
 
@@ -259,6 +264,7 @@ async fn test_upgrade_command_does_not_upgrade_to_branch() {
         .await;
 
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let wf = dir.path().join("ci.yml");
     fs::write(
         &wf,
@@ -300,6 +306,7 @@ async fn test_upgrade_command_does_not_upgrade_to_branch() {
 async fn test_set_command() {
     std::env::set_var("PINNER_NO_GLOBAL_CONFIG", "1");
     let dir = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(dir.path());
     let wf = dir.path().join("ci.yml");
     fs::write(&wf, "uses: actions/checkout@v3").unwrap();
 
@@ -348,6 +355,9 @@ async fn test_install_hook_command() {
 #[tokio::test]
 #[serial_test::serial]
 async fn test_generate_completion_command() {
+    // Run in an empty directory, away from this repository's .pinner.toml.
+    let sandbox = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(sandbox.path());
     std::env::set_var("PINNER_NO_GLOBAL_CONFIG", "1");
     let cli = Cli::try_parse_from(["pinner", "generate-completion", "bash"]).unwrap();
     let provider = UnifiedProvider::new(UnifiedProviderConfig::default()).unwrap();
@@ -450,7 +460,11 @@ vetted = [
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn test_offline_and_check_osv_conflict() {
+    // Run in an empty directory, away from this repository's .pinner.toml.
+    let sandbox = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(sandbox.path());
     std::env::set_var("PINNER_NO_GLOBAL_CONFIG", "1");
     use pinner::Cli;
     // Test that offline mode and check_osv verify conflict and return an error
@@ -499,7 +513,11 @@ async fn test_offline_and_check_osv_conflict() {
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn test_offline_and_scan_conflict() {
+    // Run in an empty directory, away from this repository's .pinner.toml.
+    let sandbox = tempdir().unwrap();
+    let _guard = pinner::TestCwdGuard::new(sandbox.path());
     std::env::set_var("PINNER_NO_GLOBAL_CONFIG", "1");
     use pinner::Cli;
     // Test that offline mode and scan command conflict and return an error
