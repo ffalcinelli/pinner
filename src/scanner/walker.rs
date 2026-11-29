@@ -1,7 +1,6 @@
 use crate::core::UpdateTask;
 use crate::error::PinnerError;
-use crate::scanner::parser::find_tasks;
-use ignore::overrides::OverrideBuilder;
+use crate::scanner::parser::find_tasks_with;
 use ignore::WalkBuilder;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -54,24 +53,6 @@ impl Scanner {
                 return Err(PinnerError::PathNotFound(path.display().to_string()));
             }
 
-            // Configure the directory walker with our ignore patterns.
-            let mut override_builder = OverrideBuilder::new(path);
-            for ignore_pattern in &self.ignore_list {
-                // If the pattern doesn't start with '!', we treat it as an exclusion
-                let pattern = if ignore_pattern.starts_with('!') {
-                    ignore_pattern.clone()
-                } else {
-                    format!("!{}", ignore_pattern)
-                };
-                override_builder
-                    .add(&pattern)
-                    .map_err(|e| PinnerError::Parse(format!("Invalid ignore pattern: {}", e)))?;
-            }
-
-            let overrides = override_builder
-                .build()
-                .map_err(|e| PinnerError::Parse(format!("Failed to build overrides: {}", e)))?;
-
             // Walk the directory and collect paths to YAML files.
             // Sorted traversal keeps tasks, reports and diffs in a stable order.
             //
@@ -81,11 +62,17 @@ impl Scanner {
             for entry in WalkBuilder::new(path)
                 .hidden(false)
                 .filter_entry(|e| e.file_name() != ".git")
-                .overrides(overrides)
                 .sort_by_file_name(|a, b| a.cmp(b))
                 .build()
             {
-                let entry = entry?;
+                // An unreadable directory or broken symlink is skipped, not fatal.
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        tracing::warn!("Skipping unreadable path: {}", e);
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
                     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -96,17 +83,26 @@ impl Scanner {
             }
         }
 
-        let ignore_list = self.ignore_list.clone();
+        // `ignore` lists dependencies (`actions/checkout`, `org/*`), never files.
+        let ignore = crate::scanner::parser::IgnoreList::new(&self.ignore_list);
 
         // Perform parsing in a blocking task to avoid stalling the async executor.
         // We use rayon for data-parallelism across all identified files.
         let results = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
-            type CollectResult = Result<(Vec<UpdateTask>, (PathBuf, String)), PinnerError>;
+            type CollectResult = Result<Option<(Vec<UpdateTask>, (PathBuf, String))>, PinnerError>;
             let results: Vec<CollectResult> = all_paths
                 .into_par_iter()
                 .map(|path| {
-                    let content = fs::read_to_string(&path)?;
+                    // A single unreadable or non-UTF-8 file is reported and skipped
+                    // instead of failing the whole scan.
+                    let content = match fs::read_to_string(&path) {
+                        Ok(content) => content,
+                        Err(e) => {
+                            tracing::warn!("Skipping {}: {}", path.display(), e);
+                            return Ok(None);
+                        }
+                    };
 
                     // Use thread-local parsers to avoid repeated initialization and ensure thread safety.
                     let tree = PARSER
@@ -120,8 +116,8 @@ impl Scanner {
                         })?;
 
                     let tasks =
-                        find_tasks(&path, tree.root_node(), content.as_bytes(), &ignore_list)?;
-                    Ok((tasks, (path, content)))
+                        find_tasks_with(&path, tree.root_node(), content.as_bytes(), &ignore)?;
+                    Ok(Some((tasks, (path, content))))
                 })
                 .collect();
             results
@@ -133,7 +129,10 @@ impl Scanner {
         let mut final_file_contents = HashMap::new();
 
         for res in results {
-            let (tasks, (path, content)) = res?;
+            // Only files with dependencies are kept for patching.
+            let Some((tasks, (path, content))) = res?.filter(|(tasks, _)| !tasks.is_empty()) else {
+                continue;
+            };
             final_tasks.extend(tasks);
             final_file_contents.insert(path, content);
         }
@@ -282,13 +281,50 @@ mod tests {
         fs::write(&wf1, "uses: a/b@v1").unwrap();
         fs::write(&wf2, "uses: c/d@v2").unwrap();
 
-        // Test ignoring by filename
-        let scanner = Scanner::new(vec!["ignore.yml".to_string()]);
-        let (tasks, _) = scanner
+        // Ignore patterns name dependencies; they never exclude files or
+        // directories (`actions/*` used to hide `.github/actions/*`).
+        let scanner = Scanner::new(vec!["ignore.yml".to_string(), "c/*".to_string()]);
+        let (tasks, contents) = scanner
             .collect_tasks(&[dir.path().to_path_buf()])
             .await
             .unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].action.0, "a/b");
+        assert!(contents.contains_key(&wf1));
+    }
+
+    #[tokio::test]
+    async fn test_scanner_ignore_does_not_hide_composite_actions() {
+        let dir = tempdir().unwrap();
+        let action_dir = dir.path().join(".github").join("actions").join("setup");
+        fs::create_dir_all(&action_dir).unwrap();
+        fs::write(
+            action_dir.join("action.yml"),
+            "runs:\n  steps:\n    - uses: org/tool@v1\n",
+        )
+        .unwrap();
+
+        let scanner = Scanner::new(vec!["actions/*".to_string()]);
+        let (tasks, _) = scanner
+            .collect_tasks(&[dir.path().join(".github")])
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].action.0, "org/tool");
+    }
+
+    #[tokio::test]
+    async fn test_scanner_skips_unreadable_files() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("good.yml"), "uses: a/b@v1").unwrap();
+        // Not valid UTF-8: reported and skipped instead of failing the scan.
+        fs::write(dir.path().join("bad.yml"), [0xff, 0xfe, 0x00]).unwrap();
+
+        let scanner = Scanner::new(vec![]);
+        let (tasks, _) = scanner
+            .collect_tasks(&[dir.path().to_path_buf()])
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
     }
 }

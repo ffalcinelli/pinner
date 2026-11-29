@@ -36,6 +36,11 @@ pub const DEFAULT_WORKFLOW_PATHS: &[&str] = &[
     ".travis.yml",
     "appveyor.yml",
     ".forgejo/workflows",
+    ".gitea/workflows",
+    "azure-pipelines.yml",
+    "azure-pipelines.yaml",
+    "buildspec.yml",
+    "buildspec.yaml",
 ];
 
 #[doc(hidden)]

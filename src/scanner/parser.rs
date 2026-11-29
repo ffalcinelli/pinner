@@ -1,7 +1,7 @@
 use crate::core::UpdateTask;
 use crate::core::{is_hash_ref, CiProvider, DependencyName};
 use crate::error::PinnerError;
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -273,6 +273,49 @@ fn resolve_gitlab_project(v_node: Node, content: &[u8]) -> Option<String> {
     Some(unquote(value.utf8_text(content).unwrap_or("")))
 }
 
+/// Dependencies to skip, compiled once per scan.
+///
+/// Patterns containing glob characters (`org/*`) are matched as globs against the
+/// dependency name; other patterns match any name containing them.
+#[derive(Default)]
+pub struct IgnoreList {
+    globs: GlobSet,
+    substrings: Vec<String>,
+}
+
+impl IgnoreList {
+    /// Compiles the patterns. Invalid globs are reported and skipped.
+    pub fn new(patterns: &[String]) -> Self {
+        let mut builder = GlobSetBuilder::new();
+        let mut substrings = Vec::new();
+        for pattern in patterns {
+            let has_wildcards = pattern
+                .chars()
+                .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'));
+            if !has_wildcards {
+                substrings.push(pattern.clone());
+                continue;
+            }
+            match Glob::new(pattern) {
+                Ok(glob) => {
+                    builder.add(glob);
+                }
+                Err(e) => tracing::warn!("Ignoring invalid ignore pattern `{}`: {}", pattern, e),
+            }
+        }
+        let globs = builder.build().unwrap_or_else(|e| {
+            tracing::warn!("Ignoring invalid ignore patterns: {}", e);
+            GlobSet::empty()
+        });
+        Self { globs, substrings }
+    }
+
+    /// Returns true if the dependency `name` should be skipped.
+    pub fn matches(&self, name: &str) -> bool {
+        self.globs.is_match(name) || self.substrings.iter().any(|p| name.contains(p.as_str()))
+    }
+}
+
 /// Identifies all dependency update tasks within a YAML AST node.
 ///
 /// This function uses tree-sitter queries to find relevant keys (like `uses`, `image`, `orbs`)
@@ -283,6 +326,16 @@ pub fn find_tasks(
     node: Node,
     content: &[u8],
     ignore_list: &[String],
+) -> Result<Vec<UpdateTask>, PinnerError> {
+    find_tasks_with(path, node, content, &IgnoreList::new(ignore_list))
+}
+
+/// Like [`find_tasks`], with an ignore list compiled once for many files.
+pub fn find_tasks_with(
+    path: &Path,
+    node: Node,
+    content: &[u8],
+    ignore_list: &IgnoreList,
 ) -> Result<Vec<UpdateTask>, PinnerError> {
     let mut results = Vec::new();
     let query = USES_QUERY
@@ -514,7 +567,7 @@ fn collect_preceding_comments(
 struct FileContext<'a> {
     path: &'a Path,
     provider: CiProvider,
-    ignore_list: &'a [String],
+    ignore_list: &'a IgnoreList,
 }
 
 struct Position {
@@ -582,25 +635,7 @@ fn create_task(
 
     let action = DependencyName::from(action_part);
 
-    let mut ignored = false;
-    for pattern in ctx.ignore_list {
-        let has_wildcards = pattern
-            .chars()
-            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'));
-        if has_wildcards {
-            if let Ok(glob) = Glob::new(pattern) {
-                if glob.compile_matcher().is_match(&action.0) {
-                    ignored = true;
-                    break;
-                }
-            }
-        } else if action.0.contains(pattern) {
-            ignored = true;
-            break;
-        }
-    }
-
-    if ignored {
+    if ctx.ignore_list.matches(&action.0) {
         return None;
     }
 
