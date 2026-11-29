@@ -46,6 +46,8 @@ curl -LsSf https://raw.githubusercontent.com/ffalcinelli/pinner/main/install.sh 
 powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/ffalcinelli/pinner/main/install.ps1 | iex"
 ```
 
+Both installers download the release archive and verify it against the SHA-256 checksum published with the release, and stop if it does not match. Set `PINNER_VERSION` (e.g. `PINNER_VERSION=v0.0.22`) to install a specific release. Releases older than the checksum files can only be installed with `PINNER_SKIP_CHECKSUM=1`.
+
 ### From source
 
 ```bash
@@ -94,7 +96,9 @@ pinner verify --format markdown
 pinner verify --format junit
 ```
 
-Each dependency is reported as **unpinned**, **compromised** (listed in `compromised`, or an OSV advisory describes a malicious or hijacked release), **vulnerable** (OSV reports ordinary vulnerabilities), **unsigned** (an image without a cosign signature), **not vetted** (`--strict` only), or pinned. Unpinned, compromised, vulnerable and not-vetted dependencies fail verification, and the OSV advisory IDs are shown in every output format. To accept a vulnerable commit after review, add it to `vetted`; vetted references are not re-checked. Unsigned images are a warning because most public images are not signed; they fail only with `--strict`. Signature and OSV checks run only with `--check-osv` (or `check_osv = true`). Values that the CI system templates at run time, such as `${{ matrix.image }}`, are skipped.
+Each dependency is reported as **unpinned**, **compromised** (listed in `compromised`, or an OSV advisory describes a malicious or hijacked release), **vulnerable** (OSV reports ordinary vulnerabilities), **unsigned** (an image without a cosign signature), **not vetted** (`--strict` only), or pinned. Unpinned, compromised, vulnerable and not-vetted dependencies fail verification, and the OSV advisory IDs are shown in every output format. To accept a vulnerable commit after review, add it to `vetted`; vetted references are not re-checked. Unsigned images are a warning because most public images are not signed; they fail only with `--strict`. Signature and OSV checks run only with `--check-osv` (or `check_osv = true`). If an OSV lookup cannot be completed (for example, the network is down), the reference is reported as **unchecked** and verification fails, because a check that did not run must not look like a passing one. With `--strict`, the same applies to image signature lookups. Values that the CI system templates at run time, such as `${{ matrix.image }}`, are skipped.
+
+`verify` exits with status `1` when dependencies fail verification, and `2` when pinner itself could not run (invalid configuration, a missing path, network or I/O errors). CI can tell the two apart.
 
 ### 4. Install Git Hook
 Automatically install a pre-commit hook to verify pinning before every commit.
@@ -163,11 +167,9 @@ ignore = ["my-org/private-action"]
 # Number of concurrent API requests (default: 10)
 concurrency = 5
 
-# Custom API URLs (for Enterprise instances)
-github_url = "https://github.mycompany.com/api/v3"
-gitlab_url = "https://gitlab.mycompany.com/api/v4"
-
 # Vetted (trusted) dependency hashes/references (Whitelist)
+# Each entry is a reviewed hash: `name@hash` or a bare hash. A bare name
+# (e.g. "actions/checkout") vets nothing and is ignored with a warning.
 # Supports plain strings or structured maps with tag versions and timestamps of insertion.
 vetted = [
     # Plain string format (backwards compatible)
@@ -178,6 +180,7 @@ vetted = [
 ]
 
 # Compromised dependency hashes/references (Blacklist)
+# A bare name here flags every hash of that dependency.
 compromised = [
     "actions/checkout@badhash1234567890badhash1234567890bad",
     { ref = "actions/checkout@evilhash1234567890evilhash1234567890bad", tag = "v3.1.0", timestamp = "2026-06-18T15:28:25Z" }
@@ -187,7 +190,7 @@ compromised = [
 no_security_feedback = false
 ```
 
-Structured entries accept either `ref` or `reference` as the key. Settings can also be given as `PINNER_`-prefixed environment variables (e.g. `PINNER_CONCURRENCY=5`). If `.pinner.toml`, `.pinner.yaml`/`.pinner.yml` or a `PINNER_` variable is invalid, Pinner stops with an error that names the problem. It does not fall back to defaults, which would silently drop your `vetted` and `compromised` lists.
+Structured entries accept either `ref` or `reference` as the key. Image entries may include the tag, as in `alpine:3.20@sha256:…`. Settings can also be given as `PINNER_`-prefixed environment variables (e.g. `PINNER_CONCURRENCY=5`). If `.pinner.toml`, `.pinner.yaml`/`.pinner.yml` or a `PINNER_` variable is invalid, Pinner stops with an error that names the problem. It does not fall back to defaults, which would silently drop your `vetted` and `compromised` lists.
 
 ## Global Configuration & Overrides 🌍
 
@@ -201,6 +204,21 @@ The local project-level `.pinner.toml` works as a strict override. If a dependen
 
 An invalid global file is skipped with a warning. Set `PINNER_NO_GLOBAL_CONFIG=1` to ignore global configuration entirely, for example for reproducible CI runs.
 
+### Custom API URLs (Enterprise instances)
+
+Provider API URLs (`github_url`, `gitlab_url`, `bitbucket_url`, `forgejo_url`, `circleci_url`) are **not** read from the repository's own `.pinner.toml`/`.pinner.yaml`. A repository you check out must not be able to redirect pinner's API requests, and the tokens sent with them, to a host of its choosing. Such keys are ignored with a warning. Set them on the command line, through the environment, or in your global configuration instead:
+
+```bash
+pinner --github-url https://github.mycompany.com/api/v3 pin
+PINNER_GITLAB_URL=https://gitlab.mycompany.com pinner pin   # /api/v4 is appended
+```
+
+```toml
+# ~/.config/pinner/config.toml
+github_url = "https://github.mycompany.com/api/v3"
+gitlab_url = "https://gitlab.mycompany.com"
+```
+
 
 ## Supported Platforms 🌐
 
@@ -211,21 +229,28 @@ Pinner supports multiple CI/CD and git hosting platforms:
 | GitHub | `actions/checkout@v4` | `GITHUB_TOKEN` |
 | GitLab | `include: project: 'org/repo'` | `GITLAB_TOKEN` |
 | Bitbucket | `pipe: atlassian/aws-s3-deploy:1.0.0` | `BITBUCKET_TOKEN` |
-| Forgejo/Gitea | `uses: forgejo/action@v1` | `FORGEJO_TOKEN` |
+| Forgejo/Gitea | `uses: https://codeberg.org/owner/action@v1` | `FORGEJO_TOKEN` |
 | **Tekton Pipelines** | `bundle: gcr.io/tekton-catalog/git-clone:0.1` | (Public bundles only) |
 | **Kubernetes** | `image: nginx:1.21.0` | `PINNER_OCI_PASSWORD` |
-| **Azure Marketplace** | `task: NodeTool@0` | `GITHUB_TOKEN` (via monorepo) |
+| **Azure Pipelines** | `task: NodeTool@0` (reported, not pinned) | — |
 | **AWS ECR** | `image: <acc>.dkr.ecr.<reg>.amazonaws.com/repo:v1` | `PINNER_OCI_PASSWORD` |
-| **CircleCI** | `image: cimg/node:16` | (Public images only) |
+| **CircleCI** | `image: cimg/node:16`, `orbs: node: circleci/node@5` | `CIRCLECI_TOKEN` |
+
+Short `uses: owner/repo@v1` references in Forgejo/Gitea workflows are resolved on GitHub: Forgejo and Gitea runners fetch them from GitHub or a faithful mirror, so the commit SHAs match. References with an explicit host, such as `https://codeberg.org/owner/repo@v1`, are resolved on that host.
+
+Azure Pipelines resolves `task:` references by name and version from its task catalog and does not accept a commit SHA. `verify` reports them as unpinned, while `pin` and `upgrade` leave them unchanged with a warning. Azure `template:` references are pinned through `resources.repositories`, not in place, so they are not scanned.
 
 ### AWS ECR Authentication
 To pin private AWS ECR images, provide the authentication token generated by the AWS CLI:
 ```bash
+PINNER_OCI_REGISTRY=<acc>.dkr.ecr.us-east-1.amazonaws.com \
 PINNER_OCI_USERNAME=AWS PINNER_OCI_PASSWORD=$(aws ecr get-login-password --region us-east-1) pinner pin
 ```
 
+Explicit OCI credentials (`--oci-username`/`--oci-password`) are sent only to the registry named by `--oci-registry` (`PINNER_OCI_REGISTRY`, `oci_registry`), which defaults to Docker Hub. An image reference added to a workflow therefore cannot collect them for another host. Token realms announced by a registry must use `https`. Other registries use the credentials from your Docker credential helper, if any.
+
 ### CircleCI Support
-Pinner explicitly supports pinning **CircleCI Docker Images** (e.g., `cimg/*`) to their immutable digests. CircleCI Orbs are not hash-pinned as they use a centralized semantic versioning registry.
+Pinner explicitly supports pinning **CircleCI Docker Images** (e.g., `cimg/*`) to their immutable digests. CircleCI Orbs are not hash-pinned: a published orb version is immutable, so an orb counts as pinned at a full `X.Y.Z` version. `pin` resolves a floating reference (`circleci/node@5`, `@5.1` or `@volatile`) to the newest matching published version. `dev:` orbs are mutable and have no published version, so `verify` reports them as unpinned.
 
 ## CI/CD Integration 🤖
 
@@ -260,14 +285,16 @@ jobs:
   verify-pinning:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@8f4b7f84864484a7bf31766abe9204da3cbe65b3 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify Pinning & Audit OSV
-        uses: ffalcinelli/pinner/action@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin to commit SHA
+        uses: ffalcinelli/pinner/action@33ac6f1c11e3cb5d73cd55ef6309cc33695e4704 # v0.0.21
         with:
           command: 'verify'
           check-osv: 'true'
           strict: 'false'
 ```
+
+The action installs the pinner release that matches the action revision you pinned, so pinning the action also pins the binary. Use the `version` input to install a different release. Inputs are passed to pinner as plain arguments, never as shell code.
 
 > [!TIP]
 > **Pinnerception Warning 🌀**
@@ -280,7 +307,7 @@ jobs:
   verify-pinning:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@8f4b7f84864484a7bf31766abe9204da3cbe65b3 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Pinner
         run: curl -LsSf https://raw.githubusercontent.com/ffalcinelli/pinner/main/install.sh | sh
       - name: Verify Pinning & Audit OSV

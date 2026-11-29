@@ -9,16 +9,17 @@ The Patcher layer is responsible for surgically editing workflow files to inject
 To modify files without changing indentation or breaking comments, `pinner` avoids re-serializing the entire parsed AST to YAML. Instead, it applies surgical string operations on the original content string using byte offsets:
 
 1.  **Line End Capture**: Locates the end of the line containing the dependency value (using `.find('\n')`). A trailing `\r` (CRLF files) is left outside the replaced range so line endings are preserved.
-2.  **Comment Processing**:
+2.  **Trailing Flow Syntax**: Text after the value is split by `split_trailing_comment` into YAML syntax (such as the ` }` closing `- { uses: a/b@v1 }`) and a `# comment`. The syntax is kept verbatim and the version comment is placed after it (`- { uses: a/b@<sha> } # v1`), so flow mappings stay valid YAML.
+3.  **Comment Processing**:
     *   Uses the shared `VERSION_COMMENT_REGEX` from `core/update.rs` (`r"^#\s*(v\d[a-zA-Z0-9.\-_+]*|main|\d[a-zA-Z0-9.\-_+]*)\s*(?:#|$)"`) to detect a version-only comment (like `# v1`, `# main` or `# v1 # note`). The token must be the whole comment or be followed by another `#`, so free-form comments such as `# mainly for X` or `# 3 retries` are never treated as versions.
     *   If matched, the old version portion is stripped, but any additional annotations in the comment (e.g., `# important comment`) are preserved.
     *   A version-only comment on the line directly above the dependency is refreshed too. Only the version token is replaced; the rest of that line and its line ending are kept.
-3.  **Separator Formatting**:
+4.  **Separator Formatting**:
     *   **GitHub/Registry**: Uses the `@` separator (e.g., `actions/checkout@<sha>`).
     *   **Bitbucket Pipes**: Uses the `:` separator (e.g., `bitbucket-pipelines:pipe:<sha>`).
     *   **GitLab Ref**: Directly overrides the `ref` value (no symbol prefix).
-4.  **Tag Annotation**: Appends the original tag version as a comment next to the SHA (e.g., `actions/checkout@<sha> # v3`). If the original tag is already a SHA or digest, the comment annotation is omitted.
-5.  **Inline Image Tags**: Image references written as `name:tag@digest` (`UpdateTask::image_tag`) keep that layout (`alpine:3.20@sha256:<new>`); no version comment is added because the tag is already visible.
+5.  **Tag Annotation**: Appends the original tag version as a comment next to the SHA (e.g., `actions/checkout@<sha> # v3`). If the original tag is already a SHA or digest, the comment annotation is omitted.
+6.  **Inline Image Tags**: Image references written as `name:tag@digest` (`UpdateTask::image_tag`) keep that layout (`alpine:3.20@sha256:<new>`); no version comment is added because the tag is already visible.
 
 ---
 
