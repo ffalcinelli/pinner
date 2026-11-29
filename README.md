@@ -327,7 +327,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify Pinning & Audit OSV
-        uses: ffalcinelli/pinner/action@33ac6f1c11e3cb5d73cd55ef6309cc33695e4704 # v0.0.21
+        uses: ffalcinelli/pinner/action@dcf9d8da304fd781e46bfe2c56580d5b170d2a04 # v0.0.22
         with:
           command: 'verify'
           check-osv: 'true'
