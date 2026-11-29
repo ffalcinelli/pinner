@@ -149,7 +149,12 @@ pub struct Cli {
     pub circleci_url: String,
 
     /// Number of concurrent API requests to make.
-    #[arg(long, global = true, env = "PINNER_CONCURRENCY")]
+    #[arg(
+        long,
+        global = true,
+        env = "PINNER_CONCURRENCY",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
     pub concurrency: Option<usize>,
     /// Actions or images to ignore (e.g., "actions/checkout").
     #[arg(long, global = true, env = "PINNER_IGNORE", value_delimiter = ',')]
@@ -408,6 +413,13 @@ mod tests {
     fn test_cli_no_cache_cache_ttl_conflict() {
         let res = Cli::try_parse_from(["pinner", "--no-cache", "--cache-ttl", "3600", "pin"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_cli_concurrency_must_be_positive() {
+        assert!(Cli::try_parse_from(["pinner", "--concurrency", "0", "pin"]).is_err());
+        let cli = Cli::try_parse_from(["pinner", "--concurrency", "4", "pin"]).unwrap();
+        assert_eq!(cli.concurrency, Some(4));
     }
 
     #[test]

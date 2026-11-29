@@ -3,9 +3,7 @@ use crate::error::PinnerError;
 use crate::resolver::provider::RemoteProvider;
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
-use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use reqwest_retry::policies::ExponentialBackoff;
-use reqwest_retry::RetryTransientMiddleware;
+use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
 
 /// Implementation of [`RemoteProvider`] for CircleCI Orbs using the GraphQL API.
@@ -41,10 +39,7 @@ impl ReqwestCircleCiProvider {
             .build()
             .map_err(|e| PinnerError::Api(format!("Failed to build reqwest client: {}", e)))?;
 
-        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
-        let client = ClientBuilder::new(reqwest_client)
-            .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-            .build();
+        let client = crate::resolver::provider::with_retries(reqwest_client);
 
         Ok(Self { client, base_url })
     }
@@ -82,6 +77,19 @@ struct OrbVersions {
 #[derive(Deserialize)]
 struct OrbVersion {
     version: String,
+}
+
+/// Maps a failed CircleCI response to an error; rate limits stop the run like
+/// they do for the other providers.
+fn circleci_error(status: reqwest::StatusCode, action: &DependencyName) -> PinnerError {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        PinnerError::RateLimit(format!(
+            "CircleCI API rate limit exceeded (HTTP {}) while resolving {}",
+            status, action
+        ))
+    } else {
+        PinnerError::Api(format!("CircleCI API error (HTTP {}): {}", status, action))
+    }
 }
 
 #[async_trait]
@@ -142,11 +150,7 @@ impl RemoteProvider for ReqwestCircleCiProvider {
             }
             Err(PinnerError::Api(format!("Orb not found: {}", action)))
         } else {
-            Err(PinnerError::Api(format!(
-                "CircleCI API error (HTTP {}): {}",
-                resp.status(),
-                action
-            )))
+            Err(circleci_error(resp.status(), action))
         }
     }
 
@@ -193,11 +197,7 @@ impl RemoteProvider for ReqwestCircleCiProvider {
             }
             Err(PinnerError::Api(format!("Orb not found: {}", action)))
         } else {
-            Err(PinnerError::Api(format!(
-                "CircleCI API error (HTTP {}): {}",
-                resp.status(),
-                action
-            )))
+            Err(circleci_error(resp.status(), action))
         }
     }
 

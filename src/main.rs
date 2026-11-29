@@ -79,15 +79,6 @@ pub async fn run_app(cli: Cli, config: pinner::config::Config) -> anyhow::Result
         .try_init()
         .ok();
 
-    let disk_cache = if cli.no_cache {
-        None
-    } else {
-        dirs::cache_dir().map(|mut p| {
-            p.push("pinner");
-            p
-        })
-    };
-
     let provider =
         pinner::resolver::UnifiedProvider::new(pinner::resolver::UnifiedProviderConfig {
             github_url: cli.github_url.clone(),
@@ -100,8 +91,6 @@ pub async fn run_app(cli: Cli, config: pinner::config::Config) -> anyhow::Result
             forgejo_token: cli.forgejo_token.clone(),
             circleci_url: cli.circleci_url.clone(),
             circleci_token: cli.circleci_token.clone(),
-            disk_cache_path: disk_cache,
-            offline: cli.offline,
         })?;
     let registry = OciRegistryProvider::new(cli.oci_username.clone(), cli.oci_password.clone())
         .with_credential_registry(cli.oci_registry.clone())

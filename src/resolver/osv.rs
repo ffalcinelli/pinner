@@ -1,8 +1,7 @@
 use crate::error::PinnerError;
 use crate::resolver::provider::{decode_cached_value, encode_cached_value};
 use moka::future::Cache;
-use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
+use reqwest_middleware::ClientWithMiddleware;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -135,12 +134,8 @@ impl OsvClient {
                 );
                 reqwest::Client::new()
             });
-        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
-
         Self {
-            client: ClientBuilder::new(client)
-                .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-                .build(),
+            client: crate::resolver::provider::with_retries(client),
             memory_cache: Cache::builder()
                 .max_capacity(1000)
                 .time_to_live(memory_ttl)

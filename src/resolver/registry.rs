@@ -3,8 +3,7 @@ use crate::error::PinnerError;
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
-use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
+use reqwest_middleware::ClientWithMiddleware;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -95,10 +94,7 @@ fn build_client() -> ClientWithMiddleware {
             reqwest::Client::new()
         });
 
-    let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
-    ClientBuilder::new(reqwest_client)
-        .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-        .build()
+    crate::resolver::provider::with_retries(reqwest_client)
 }
 
 /// Implementation of [`RegistryProvider`] for OCI-compliant registries.

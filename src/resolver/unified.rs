@@ -45,7 +45,8 @@ impl Resolver {
             registry,
             osv,
             upgrade_strategy,
-            concurrency,
+            // `buffer_unordered(0)` never polls its stream and would hang forever.
+            concurrency: concurrency.max(1),
         }
     }
 
@@ -315,6 +316,8 @@ async fn select_candidate_tag(
     Ok(tags
         .into_iter()
         .filter_map(|t| parse_relaxed_semver(&t).map(|v| (t, v)))
+        // A stable version is never upgraded to a pre-release (`1.3.0-rc.1`).
+        .filter(|(_, v)| v.pre.is_empty() || !cv.pre.is_empty())
         .filter(|(_, v)| match strategy {
             UpgradeStrategy::Major => v.major == cv.major,
             UpgradeStrategy::Minor => v.major == cv.major && v.minor == cv.minor,
@@ -787,6 +790,34 @@ mod tests {
             key: "orbs".to_string(),
             provider: crate::core::CiProvider::CircleCI,
         }
+    }
+
+    #[tokio::test]
+    async fn test_select_candidate_skips_prereleases_for_stable_versions() {
+        let mut remote = MockRemoteProvider::new();
+        remote.expect_list_tags().returning(|_, _| {
+            Ok(vec![
+                "v1.2.0".to_string(),
+                "v1.3.0-rc.1".to_string(),
+                "v1.2.5".to_string(),
+                "v2.0.0".to_string(),
+            ])
+        });
+        let mut task = orb_task("v1.2.0");
+        task.key = "uses".to_string();
+        task.action = "actions/checkout".into();
+
+        let major = select_candidate_tag(&task, &remote, &UpgradeStrategy::Major)
+            .await
+            .unwrap();
+        assert_eq!(major.as_deref(), Some("v1.2.5"));
+
+        // A pre-release may move to a newer pre-release.
+        task.current_tag = Some("v1.3.0-rc.0".to_string());
+        let minor = select_candidate_tag(&task, &remote, &UpgradeStrategy::Minor)
+            .await
+            .unwrap();
+        assert_eq!(minor.as_deref(), Some("v1.3.0-rc.1"));
     }
 
     #[tokio::test]
