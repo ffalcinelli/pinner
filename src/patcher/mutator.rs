@@ -28,6 +28,15 @@ pub fn apply_update(
 
     let suffix = &content[res.task.end..line_end];
 
+    // Flow-style YAML (`- { uses: a/b@v1 }`) has syntax after the value. It is kept
+    // verbatim, and the version comment goes after it, at the end of the line.
+    let (code, suffix) = split_trailing_comment(suffix);
+    let code = if code.trim().is_empty() {
+        ""
+    } else {
+        code.trim_end()
+    };
+
     // logic to handle existing comments:
     // If the comment was just the version (e.g., "# v1"), we want to replace it.
     // If it contained more info (e.g., "# v1 # important"), we want to keep the extra info.
@@ -70,7 +79,7 @@ pub fn apply_update(
     };
 
     let new_val = if res.task.key == "ref" {
-        format!("{}{}{}", res.new_sha, new_comment, extra_suffix)
+        format!("{}{}{}{}", res.new_sha, code, new_comment, extra_suffix)
     } else if let Some(inline_tag) = &res.task.image_tag {
         // Keep the `name:tag@digest` layout. The tag is already visible inline,
         // so no version comment is added.
@@ -80,14 +89,14 @@ pub fn apply_update(
             .filter(|t| !is_hash_ref(t))
             .unwrap_or(inline_tag);
         format!(
-            "{}:{}@{}{}",
-            res.task.action, tag, res.new_sha, extra_suffix
+            "{}:{}@{}{}{}",
+            res.task.action, tag, res.new_sha, code, extra_suffix
         )
     } else {
         let separator = if res.task.key == "pipe" { ":" } else { "@" };
         format!(
-            "{}{}{}{}{}",
-            res.task.action, separator, res.new_sha, new_comment, extra_suffix
+            "{}{}{}{}{}{}",
+            res.task.action, separator, res.new_sha, code, new_comment, extra_suffix
         )
     };
 
@@ -143,11 +152,111 @@ pub fn apply_update(
     Ok(Some((full_old_text, full_new_text)))
 }
 
+/// Splits the text after a value into the YAML syntax that follows it (e.g. the
+/// ` }` closing a flow mapping) and a trailing `# comment`.
+///
+/// A `#` starts a comment only at the start or after whitespace, and never inside
+/// a quoted string.
+fn split_trailing_comment(suffix: &str) -> (&str, &str) {
+    let mut quote: Option<char> = None;
+    let mut prev_ws = true;
+    for (i, c) in suffix.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '#' && prev_ws => return (&suffix[..i], &suffix[i..]),
+            None => {}
+        }
+        prev_ws = c.is_whitespace();
+    }
+    (suffix, "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{DependencyName, DependencyRef, UpdateResult, UpdateTask};
     use std::path::PathBuf;
+
+    /// Scans `yaml`, pins every task to `sha` (keeping its tag as `new_tag`), and
+    /// applies the updates from the highest offset down, like the patcher does.
+    fn pin_all(yaml: &str, path: &str, sha: &str) -> String {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_yaml::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(yaml, None).unwrap();
+        let mut tasks = crate::scanner::parser::find_tasks(
+            std::path::Path::new(path),
+            tree.root_node(),
+            yaml.as_bytes(),
+            &[],
+        )
+        .unwrap();
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.start));
+        let mut content = yaml.to_string();
+        for task in tasks {
+            let res = UpdateResult {
+                action: task.action.clone(),
+                path: task.path.clone(),
+                old_tag: task.current_tag.clone(),
+                new_tag: task.current_tag.clone(),
+                new_sha: DependencyRef::from(sha.to_string()),
+                task,
+            };
+            apply_update(&mut content, &res).unwrap();
+        }
+        let reparsed = parser.parse(&content, None).unwrap();
+        assert!(
+            !reparsed.root_node().has_error(),
+            "invalid YAML:\n{content}"
+        );
+        content
+    }
+
+    #[test]
+    fn test_split_trailing_comment() {
+        assert_eq!(split_trailing_comment(" # v1"), (" ", "# v1"));
+        assert_eq!(split_trailing_comment(" } # v1"), (" } ", "# v1"));
+        assert_eq!(split_trailing_comment(" }"), (" }", ""));
+        assert_eq!(split_trailing_comment("#x"), ("", "#x"));
+        assert_eq!(
+            split_trailing_comment(", k: 'a # b' }"),
+            (", k: 'a # b' }", "")
+        );
+        assert_eq!(split_trailing_comment("a#b"), ("a#b", ""));
+    }
+
+    #[test]
+    fn test_apply_update_flow_mapping_keeps_braces() {
+        let sha = "1111111111111111111111111111111111111111";
+        let out = pin_all(
+            "steps:\n  - { uses: a/b@v1 }\n  - { uses: c/d@v2 } # note\n",
+            ".github/workflows/ci.yml",
+            sha,
+        );
+        assert_eq!(
+            out,
+            format!(
+                "steps:\n  - {{ uses: a/b@{sha} }} # v1\n  - {{ uses: c/d@{sha} }} # v2 # note\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_apply_update_nested_flow_mapping() {
+        let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let out = pin_all(
+            "services: {db: {image: postgres:14}}\n",
+            ".github/workflows/ci.yml",
+            digest,
+        );
+        assert_eq!(
+            out,
+            format!("services: {{db: {{image: postgres@{digest}}}}} # 14\n")
+        );
+    }
 
     #[test]
     fn test_apply_update_basic() {

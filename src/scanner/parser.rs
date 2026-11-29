@@ -94,11 +94,20 @@ impl CiProvider {
             CiProvider::Bitbucket => matches!(key, "pipe" | "image"),
             // CircleCI support includes Docker Images (e.g. cimg/*) and Orbs.
             CiProvider::CircleCI => matches!(key, "image" | "orbs"),
-            CiProvider::AzureDevOps => matches!(key, "task" | "template" | "image"),
+            // Azure `template:` references are local files or `file@repository-alias`
+            // and are pinned through `resources.repositories`, not in place.
+            CiProvider::AzureDevOps => matches!(key, "task" | "image"),
             CiProvider::AwsCodeBuild => matches!(key, "image"),
             CiProvider::Tekton => matches!(key, "bundle" | "image"),
             CiProvider::Kubernetes => matches!(key, "image"),
-            CiProvider::Unknown => true,
+            // Without a known provider, only keys that are unambiguous dependency
+            // references are considered; `ref`, `task` or `template` are too generic.
+            CiProvider::Unknown => {
+                matches!(
+                    key,
+                    "uses" | "image" | "container" | "pipe" | "orbs" | "bundle"
+                )
+            }
         }
     }
 }
@@ -124,13 +133,27 @@ static USES_QUERY: LazyLock<Result<Query, String>> = LazyLock::new(|| {
         &tree_sitter_yaml::LANGUAGE.into(),
         r#"
         ; Capture standard key-value pairs where the key matches our known dependency triggers.
+        ; Keys may be plain or quoted, and pairs may be in block or flow (`{ uses: x }`) style.
         (block_mapping_pair
           key: [
-            (flow_node (plain_scalar (string_scalar) @key))
+            (flow_node [
+              (plain_scalar (string_scalar) @key)
+              (double_quote_scalar) @key
+              (single_quote_scalar) @key
+            ])
             (plain_scalar (string_scalar) @key)
           ]
           value: (_) @value
-          (#match? @key "^(uses|pipe|image|include|ref|task|template|bundle|container)$"))
+          (#match? @key "^[\"']?(uses|pipe|image|include|ref|task|template|bundle|container)[\"']?$"))
+
+        (flow_pair
+          key: (flow_node [
+            (plain_scalar (string_scalar) @key)
+            (double_quote_scalar) @key
+            (single_quote_scalar) @key
+          ])
+          value: (_) @value
+          (#match? @key "^[\"']?(uses|pipe|image|include|ref|task|template|bundle|container)[\"']?$"))
 
         ; Capture CircleCI Orbs which have a nested structure: orbs -> name -> value.
         (block_mapping_pair
@@ -169,26 +192,84 @@ fn unquote(s: &str) -> String {
     s.to_string()
 }
 
+fn is_pair(node: &Node) -> bool {
+    matches!(node.kind(), "block_mapping_pair" | "flow_pair")
+}
+
+fn is_scalar(node: &Node) -> bool {
+    matches!(
+        node.kind(),
+        "plain_scalar" | "double_quote_scalar" | "single_quote_scalar" | "string_scalar"
+    )
+}
+
+/// Returns the unquoted key of a mapping pair.
+fn pair_key(pair: Node, content: &[u8]) -> Option<String> {
+    let key = pair.child_by_field_name("key")?;
+    Some(unquote(key.utf8_text(content).unwrap_or("")))
+}
+
+/// Returns the scalar node holding a dependency value, looking through the
+/// `flow_node` wrapper and any anchor (`&name`) or tag (`!tag`).
+///
+/// Mappings, sequences, aliases and block scalars (`|`, `>`) are not dependency
+/// strings and yield `None`, so their text is never mistaken for a reference.
+fn scalar_value(node: Node) -> Option<Node> {
+    if is_scalar(&node) {
+        return Some(node);
+    }
+    if node.kind() != "flow_node" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let child = node
+        .named_children(&mut cursor)
+        .find(|c| !matches!(c.kind(), "anchor" | "tag"))?;
+    is_scalar(&child).then_some(child)
+}
+
+/// Returns the value node of the `key` entry of a (block or flow) mapping value.
+fn mapping_entry<'a>(value: Node<'a>, content: &[u8], key: &str) -> Option<Node<'a>> {
+    let mut cursor = value.walk();
+    let mapping = value
+        .named_children(&mut cursor)
+        .find(|c| matches!(c.kind(), "block_mapping" | "flow_mapping"))?;
+    let mut cursor = mapping.walk();
+    let pair = mapping
+        .named_children(&mut cursor)
+        .find(|c| is_pair(c) && pair_key(*c, content).as_deref() == Some(key))?;
+    pair.child_by_field_name("value")
+}
+
+/// Returns the key of the nearest mapping pair enclosing `pair`.
+fn parent_key(pair: Node, content: &[u8]) -> Option<String> {
+    let mut node = pair.parent()?;
+    loop {
+        if is_pair(&node) {
+            return pair_key(node, content);
+        }
+        node = node.parent()?;
+    }
+}
+
 /// Resolves the GitLab project name for an `include` entry.
 ///
-/// In GitLab CI, an `include` can specify a `project` and a `ref`.
-/// This function walks the AST to find the sibling `project` key for a given `ref` value.
+/// In GitLab CI, an `include` can specify a `project` and a `ref`. This function
+/// finds the sibling `project` key of a `ref` value, but only inside an `include:`
+/// entry: a `ref` elsewhere (e.g. `needs: [{project, job, ref}]`, where GitLab
+/// looks artifacts up by ref name) is not a dependency.
 fn resolve_gitlab_project(v_node: Node, content: &[u8]) -> Option<String> {
     let parent_pair = v_node.parent()?;
+    if parent_key(parent_pair, content).as_deref() != Some("include") {
+        return None;
+    }
     let mapping = parent_pair.parent()?;
     let mut cursor = mapping.walk();
-    for child in mapping.children(&mut cursor) {
-        if child.kind() == "block_mapping_pair" {
-            if let Some(k_node) = child.child_by_field_name("key") {
-                if k_node.utf8_text(content).unwrap_or("") == "project" {
-                    if let Some(v_node) = child.child_by_field_name("value") {
-                        return Some(unquote(v_node.utf8_text(content).unwrap_or("")));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let project_pair = mapping
+        .named_children(&mut cursor)
+        .find(|c| is_pair(c) && pair_key(*c, content).as_deref() == Some("project"))?;
+    let value = scalar_value(project_pair.child_by_field_name("value")?)?;
+    Some(unquote(value.utf8_text(content).unwrap_or("")))
 }
 
 /// Identifies all dependency update tasks within a YAML AST node.
@@ -237,7 +318,7 @@ pub fn find_tasks(
         let mut current_key = String::new();
         for cap in m.captures() {
             if cap.index == key_idx {
-                current_key = cap.node.utf8_text(content).unwrap_or("").to_string();
+                current_key = unquote(cap.node.utf8_text(content).unwrap_or(""));
             } else if cap.index == value_idx {
                 if !provider.supports_key(&current_key) {
                     continue;
@@ -265,18 +346,40 @@ pub fn find_tasks(
                     }
                 }
 
-                let v_node = cap.node;
-                if current_key == "container"
-                    && (v_node.kind() == "block_node" || v_node.kind() == "block_mapping")
+                // GitHub step inputs (`with: { image: … }`) are parameters of the
+                // action, not dependencies of the workflow.
+                if matches!(
+                    provider,
+                    CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea
+                ) && cap
+                    .node
+                    .parent()
+                    .and_then(|pair| parent_key(pair, content))
+                    .as_deref()
+                    == Some("with")
                 {
                     continue;
                 }
+
+                // Only scalars are dependency references. GitLab and Bitbucket also
+                // accept `image: { name: ruby:3, entrypoint: [...] }`.
+                let v_node = match scalar_value(cap.node) {
+                    Some(n) => n,
+                    None if current_key == "image" => {
+                        match mapping_entry(cap.node, content, "name").and_then(scalar_value) {
+                            Some(n) => n,
+                            None => continue,
+                        }
+                    }
+                    None => continue,
+                };
                 let mut val = unquote(v_node.utf8_text(content).unwrap_or(""));
 
                 // GitLab special case: combine 'project' and 'ref' into a single virtual dependency.
                 if current_key == "ref" {
-                    if let Some(project) = resolve_gitlab_project(v_node, content) {
-                        val = format!("{}@{}", project, val);
+                    match resolve_gitlab_project(cap.node, content) {
+                        Some(project) => val = format!("{}@{}", project, val),
+                        None => continue,
                     }
                 }
 
@@ -406,7 +509,7 @@ fn create_task(
     comment: Option<String>,
     key: String,
 ) -> Option<UpdateTask> {
-    if key == "include" || key == "project" {
+    if key == "include" || key == "project" || key == "template" {
         return None;
     }
     if key == "container"
@@ -773,15 +876,104 @@ steps:
         let path = Path::new("azure-pipelines.yml");
         let results = find_tasks(path, tree.root_node(), &content, &[]).unwrap();
 
-        assert_eq!(results.len(), 2);
+        // `template: file@repo-alias` is pinned via `resources.repositories`, not in place.
+        assert_eq!(results.len(), 1);
 
         let task = results.iter().find(|r| r.key == "task").unwrap();
         assert_eq!(task.action.0, "NodeTool");
         assert_eq!(task.current_tag.as_deref(), Some("0"));
+    }
 
-        let template = results.iter().find(|r| r.key == "template").unwrap();
-        assert_eq!(template.action.0, "templates/build.yml");
-        assert_eq!(template.current_tag.as_deref(), Some("templates-repo"));
+    fn scan(path: &str, yaml: &str) -> Vec<UpdateTask> {
+        let (tree, content) = parse_yaml(yaml);
+        find_tasks(Path::new(path), tree.root_node(), &content, &[]).unwrap()
+    }
+
+    fn names(tasks: &[UpdateTask]) -> Vec<(String, Option<String>)> {
+        tasks
+            .iter()
+            .map(|t| (t.action.0.clone(), t.current_tag.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn test_find_tasks_flow_style_and_quoted_keys() {
+        let yaml = "steps:\n  - { uses: a/b@v1 }\n  - \"uses\": c/d@v2\n  - 'uses': e/f@v3\nservices: {db: {image: postgres:14}}\n";
+        let tasks = scan(".github/workflows/ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![
+                ("a/b".to_string(), Some("v1".to_string())),
+                ("c/d".to_string(), Some("v2".to_string())),
+                ("e/f".to_string(), Some("v3".to_string())),
+                ("postgres".to_string(), Some("14".to_string())),
+            ]
+        );
+        // Offsets cover only the value, so patching keeps the surrounding braces.
+        assert_eq!(&yaml[tasks[0].start..tasks[0].end], "a/b@v1");
+    }
+
+    #[test]
+    fn test_find_tasks_anchor_points_at_scalar() {
+        let yaml = "steps:\n  - uses: &co actions/checkout@v4\n";
+        let tasks = scan(".github/workflows/ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("actions/checkout".into(), Some("v4".into()))]
+        );
+        assert_eq!(&yaml[tasks[0].start..tasks[0].end], "actions/checkout@v4");
+    }
+
+    #[test]
+    fn test_find_tasks_skips_non_scalar_values() {
+        let yaml =
+            "steps:\n  - uses: >-\n      a/b@v1\njob:\n  image: !reference [.defaults, image]\n";
+        assert!(scan(".gitlab-ci.yml", yaml).is_empty());
+        assert!(scan(".github/workflows/ci.yml", yaml).is_empty());
+    }
+
+    #[test]
+    fn test_find_tasks_gitlab_image_mapping() {
+        let yaml = "job:\n  image:\n    name: ruby:3.3\n    entrypoint: [\"\"]\n";
+        let tasks = scan(".gitlab-ci.yml", yaml);
+        assert_eq!(names(&tasks), vec![("ruby".into(), Some("3.3".into()))]);
+        assert_eq!(&yaml[tasks[0].start..tasks[0].end], "ruby:3.3");
+    }
+
+    #[test]
+    fn test_find_tasks_gitlab_ref_only_under_include() {
+        let yaml = r#"
+include:
+  - project: group/templates
+    ref: v1.0
+job:
+  needs:
+    - project: group/other
+      job: build
+      ref: main
+"#;
+        let tasks = scan(".gitlab-ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("group/templates".into(), Some("v1.0".into()))]
+        );
+    }
+
+    #[test]
+    fn test_find_tasks_ignores_github_step_inputs() {
+        let yaml = "steps:\n  - uses: anchore/scan-action@v3\n    with:\n      image: localbuild/app:latest\n";
+        let tasks = scan(".github/workflows/ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("anchore/scan-action".into(), Some("v3".into()))]
+        );
+    }
+
+    #[test]
+    fn test_unknown_provider_skips_generic_keys() {
+        let yaml = "ref: main\ntemplate: foo\ntask: Bash@3\nimage: alpine:3\n";
+        let tasks = scan("some/random.yml", yaml);
+        assert_eq!(names(&tasks), vec![("alpine".into(), Some("3".into()))]);
     }
 
     #[test]

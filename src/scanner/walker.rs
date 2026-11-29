@@ -74,7 +74,13 @@ impl Scanner {
 
             // Walk the directory and collect paths to YAML files.
             // Sorted traversal keeps tasks, reports and diffs in a stable order.
+            //
+            // Hidden entries are included: CI configuration lives in `.github/`,
+            // `.gitlab-ci.yml`, `.circleci/`, …, which the default hidden-file filter
+            // would skip whenever a parent directory is passed (e.g. `-w .`).
             for entry in WalkBuilder::new(path)
+                .hidden(false)
+                .filter_entry(|e| e.file_name() != ".git")
                 .overrides(overrides)
                 .sort_by_file_name(|a, b| a.cmp(b))
                 .build()
@@ -156,6 +162,32 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].action.0, "actions/checkout");
         assert!(contents.contains_key(&wf));
+    }
+
+    #[tokio::test]
+    async fn test_scanner_finds_hidden_ci_dirs_under_explicit_root() {
+        let dir = tempdir().unwrap();
+        let wf_dir = dir.path().join(".github").join("workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(
+            wf_dir.join("ci.yml"),
+            "steps:\n  - uses: actions/checkout@v3\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".gitlab-ci.yml"), "image: alpine:3\n").unwrap();
+        // Files inside .git are never scanned.
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git").join("x.yml"), "image: busybox:1\n").unwrap();
+
+        let scanner = Scanner::new(vec![]);
+        let (tasks, _) = scanner
+            .collect_tasks(&[dir.path().to_path_buf()])
+            .await
+            .unwrap();
+
+        let mut names: Vec<_> = tasks.iter().map(|t| t.action.0.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["actions/checkout", "alpine"]);
     }
 
     #[tokio::test]
