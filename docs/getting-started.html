@@ -99,7 +99,7 @@
             
             <p class="text-gray-400 mb-6 leading-relaxed">
                 Navigate to your repository and run the <code class="text-sky-300">pin</code> command. 
-                By default, Pinner looks for files in <code class="text-gray-300">.github/workflows/</code>.
+                By default, Pinner processes the standard CI paths that exist: <code class="text-gray-300">.github/workflows/</code>, <code class="text-gray-300">.github/actions/</code>, <code class="text-gray-300">action.yml</code>, <code class="text-gray-300">.gitlab-ci.yml</code>, <code class="text-gray-300">bitbucket-pipelines.yml</code>, <code class="text-gray-300">.circleci/config.yml</code>, <code class="text-gray-300">.forgejo/workflows/</code>, <code class="text-gray-300">.gitea/workflows/</code>, <code class="text-gray-300">azure-pipelines.yml</code> and <code class="text-gray-300">buildspec.yml</code>. Pass <code class="text-gray-300">-w &lt;path&gt;</code> to choose others; hidden directories are always included.
             </p>
 
             <div class="terminal rounded-xl overflow-hidden border border-gray-800">

@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ❓ **Checks that did not run fail `verify`**: With `--check-osv`, an OSV lookup that fails (and, with `--strict`, an image signature lookup) is reported as *unchecked* and fails verification, instead of leaving the dependency marked as pinned.
 - 🔵 **Orbs**: An orb counts as pinned only at a full `X.Y.Z` version. `pin` resolves `@5`, `@5.1` and `@volatile` to the newest matching published version; `dev:` orbs are reported as unpinned.
 - 🟦 **Azure Pipelines tasks are reported, not rewritten**: Azure does not accept a commit SHA for `task:`. Previously every task was pinned to the SHA of the latest `azure-pipelines-tasks` release, which broke the pipeline. `template:` references are no longer scanned.
+- 🧾 **Strict configuration**: Unknown keys in `.pinner.toml`/`.pinner.yaml` or `PINNER_*` variables are rejected, so a typo cannot silently disable a setting. New `--no-dry-run`, `--no-offline`, `verify --no-check-osv` and `verify --no-strict` flags override `true` values from the configuration.
+- 🧰 **`init` and `install-hook` honor `--yes` and `--dry-run`**: `init --yes` starts with an empty vetted list.
+- 🗂️ **More default paths**: `.gitea/workflows`, `azure-pipelines.yml` and `buildspec.yml` are processed when no `--workflows` are given.
 - ⏱️ **Timeouts and retries**: Every request has a 30 s timeout (10 s to connect) and a `pinner/<version>` User-Agent. A rate-limited request makes at most three attempts (it could make twelve), and CircleCI rate limits stop the run like other providers.
 
 ### Fixed
@@ -33,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 🚨 **Errors are no longer hidden**: Rate-limit, authentication and server errors from default-branch, tag-list and release lookups used to be turned into `main` or an empty list. Only a `404` falls back now.
 - 🧭 **Routing**: Any action whose name merely contained `forgejo` was sent to Codeberg. Hosts now match as a prefix (`codeberg.org/…`), and the host is stripped before the API call. Bitbucket Data Center tag lists parse `displayId`, and branch lookups require an exact name (`main` no longer matches `maintenance`).
 - ♾️ **`--concurrency 0` hung forever**: It is now rejected.
+- 🛑 **No silent writes or skips**: With `--quiet` or a non-text `--format`, `pin`/`upgrade` wrote files without asking; they now require `--yes`. Without a terminal, a prompt used to answer "no" for every file and exit successfully; it now fails with a hint to pass `--yes`.
+- 🧷 **Safer patching**: A file changed on disk while pinner was resolving is skipped instead of overwritten. A failed write no longer aborts the run, so the JSON summary is still printed. Quoted values stay quoted, and a `# 1` inside a `run: |` script is no longer mistaken for a version comment.
+- 🪝 **`install-hook`** writes to the hooks directory git actually uses (`core.hooksPath`, worktrees, submodules), never replaces a hook it did not install without `--yes`, honors `--dry-run`, and runs `pinner verify` without `--quiet`, so a blocked commit says why.
+- 🧹 **`--ignore` no longer hides files**: Patterns were also applied to the file walk, so `--ignore 'actions/*'` skipped every composite action in `.github/actions/`. They now only filter dependencies. A single unreadable or non-UTF-8 YAML file is skipped with a warning instead of failing the scan.
+- 📝 **`scan` keeps your `.pinner.toml`**: It used to re-serialize the file, dropping comments and unknown keys. It now edits the arrays in place, honors `--dry-run` and `--quiet`, leaves `.pinner.yaml` projects alone, and exits with status `1` when compromised dependencies are found.
+- 🔀 **`pr-create`** runs git in the repository containing the workflows, restores a detached HEAD, refuses to reset an existing branch, and prints the URL of the new Pull/Merge Request.
+- ⬆️ **`upgrade -i`** lists orb upgrades, digest refreshes and `commit`-strategy upgrades, and no longer lists dependencies that would not change.
+- ⚙️ **`PINNER_IGNORE=a,b` broke startup**: Comma-separated lists are now accepted in `ignore`/`workflows`.
 
 ## [0.0.21] - 2026-11-12
 

@@ -173,12 +173,12 @@
 
                 <div class="border-l-2 border-orange-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">install-hook</h3>
-                    <p class="text-gray-400">Installs a git pre-commit hook in your local repository that automatically runs <code>pinner verify</code> before every commit.</p>
+                    <p class="text-gray-400">Installs a git pre-commit hook that runs <code>pinner verify</code> before every commit, in the directory git runs hooks from (so <code>core.hooksPath</code>, worktrees and submodules work). An existing hook that pinner did not install is only replaced with <code>--yes</code>; <code>--dry-run</code> shows the hook instead of writing it.</p>
                 </div>
 
                 <div class="border-l-2 border-teal-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">init</h3>
-                    <p class="text-gray-400">Automatically initializes a <code>.pinner.toml</code> configuration file for your repository with sensible defaults.</p>
+                    <p class="text-gray-400">Automatically initializes a <code>.pinner.toml</code> configuration file for your repository with sensible defaults. With <code>--yes</code> the vetted list starts empty; <code>--dry-run</code> prints the file instead of writing it.</p>
                 </div>
 
                 <div class="border-l-2 border-pink-500/30 pl-6">
@@ -188,13 +188,13 @@
 
                 <div class="border-l-2 border-red-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">scan</h3>
-                    <p class="text-gray-400 mb-2">Queries OpenSSF OSV for vulnerabilities, performs Cosign provenance verification for OCI images, and prompts to save vetted whitelists and compromised blacklists in `.pinner.toml`.</p>
+                    <p class="text-gray-400 mb-2">Queries OpenSSF OSV for vulnerabilities, performs Cosign provenance verification for OCI images, and prompts to save vetted whitelists and compromised blacklists in <code>.pinner.toml</code>, keeping its comments. <code>--dry-run</code> only prints the entries, and the command exits with status 1 when compromised dependencies are found.</p>
                     <p class="text-xs text-gray-400">Supports the <code>--upgrade-strategy</code> flag to scan candidates.</p>
                 </div>
 
                 <div class="border-l-2 border-violet-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">pr-create</h3>
-                    <p class="text-gray-400 mb-2">Automatically runs pinning on your workflows, creates a new git branch locally, commits changes, pushes to remote origin, and opens a Pull Request/Merge Request on GitHub/GitLab using configured API tokens. Tracked files must have no uncommitted changes; only files changed by pinner are committed, and the branch is pushed with <code>--force-with-lease</code>.</p>
+                    <p class="text-gray-400 mb-2">Automatically runs pinning on your workflows, creates a new git branch locally, commits changes, pushes to remote origin, and opens a Pull Request/Merge Request on GitHub/GitLab using configured API tokens. Tracked files must have no uncommitted changes; only files changed by pinner are committed, and the branch is pushed with <code>--force-with-lease</code>. Git runs in the repository containing the workflows, an existing branch is never reset, and the URL of the new request is printed.</p>
                     <div class="text-xs text-gray-400">
                         Options:
                         <ul class="list-disc pl-5 mt-1 space-y-1">
