@@ -9,6 +9,8 @@ The Resolver layer translates symbolic tags (e.g., `@v3`, `:latest`) into immuta
 The Resolver is highly modular and utilizes dependency injection via two main traits, enabling offline stubbing and mock-based testing:
 
 ### 1. `RemoteProvider` (`src/resolver/provider.rs`)
+The trait lives in `provider.rs`, which re-exports its supporting modules: `http.rs` (client defaults, retries, `BaseHttpClient`), `cache.rs` (`CachedProvider`) and `routing.rs` (`ProviderRegistry`, `UnifiedProvider`).
+
 Used for action/template repository resolution (e.g., GitHub, GitLab):
 *   `get_commit_sha`: Retrieves the commit SHA-1 for a tag or branch.
 *   `get_latest_release`: Discovers the latest official release version tag.
@@ -43,7 +45,8 @@ To prevent API rate-limiting and accelerate execution, `CachedProvider<T: Remote
 1.  **Memory Cache**: Uses the `moka` crate for high-performance, asynchronous in-memory caching.
 2.  **Disk Cache**: Uses the `cacache` crate for persistent, directory-based caching.
 3.  **Offline Mode**: When offline mode is enabled, network requests are bypassed, and values are exclusively read from cache. If a cache miss occurs, `PinnerError::Offline` is returned. `run_with_config` also returns `PinnerError::Offline` for commands that need the network (`scan`, `verify --check-osv`).
-4.  **Cache Keys**: Memory keys include the action, tag and YAML key. Disk keys are additionally scoped by a namespace (`CachedProvider::with_namespace`) that `lib.rs` builds from the configured provider URLs, so results cached for github.com are never served for a GitHub Enterprise host with the same repository names.
+4.  **Tag Lists**: `list_tags` is cached in memory only (a fresh list each run), and concurrent lookups of the same repository share one request (`moka`'s `try_get_with`; errors are shared via `PinnerError::duplicate`, which keeps their fatality).
+5.  **Cache Keys**: Memory keys include the action, tag and YAML key. Disk keys are additionally scoped by a namespace (`CachedProvider::with_namespace`) that `lib.rs` builds from the configured provider URLs, so results cached for github.com are never served for a GitHub Enterprise host with the same repository names.
 
 ---
 
@@ -51,7 +54,7 @@ To prevent API rate-limiting and accelerate execution, `CachedProvider<T: Remote
 
 OCI container images are resolved to digests using standard registry APIs:
 *   **Image Parsing** (`parse_image_ref`): Names without a registry host go to Docker Hub (`registry-1.docker.io`, with single-segment names under `library/`); `docker.io` and `index.docker.io` are normalized to it.
-*   **Authentication**: Supports Docker credentials lookup via `docker-credential` helpers or explicit `--oci-username`/`--oci-password` (basic auth). Explicit credentials are sent only to the `--oci-registry` host (`with_credential_registry`, default Docker Hub), and token realms must be `https` (`is_trusted_realm`; plain `http` is accepted only for loopback hosts), so an image added to a workflow cannot collect them.
+*   **Authentication**: Supports Docker credentials lookup via `docker-credential` helpers (an external process, run on the blocking pool) or explicit `--oci-username`/`--oci-password` (basic auth). Explicit credentials are sent only to the `--oci-registry` host (`with_credential_registry`, default Docker Hub), and token realms must be `https` (`is_trusted_realm`; plain `http` is accepted only for loopback hosts), so an image added to a workflow cannot collect them.
 *   **Docker Hub Handling**: Pre-fetches a bearer token from `auth.docker.io`, saving a round-trip.
 *   **Token Challenges**: Other registries (GHCR, Quay, GCR, …) are tried directly. On a `401` with `WWW-Authenticate: Bearer realm=…,service=…,scope=…`, a token is fetched from the realm (with credentials when available) and the request is retried. This is what makes anonymous pulls of public images work.
 *   **Multi-Platform Digests**: The `Accept` header lists the OCI image index and Docker manifest list types first, so a tag resolves to the digest covering every platform rather than a single-platform fallback.

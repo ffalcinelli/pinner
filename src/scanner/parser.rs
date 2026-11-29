@@ -367,6 +367,24 @@ pub fn find_tasks_with(
     // we "buffer" the value until we see if a comment follows it on the same line.
     let mut last_value: Option<(usize, usize, String, Point, String)> = None;
 
+    // Turns a buffered value (and its same-line comment, if any) into a task.
+    let flush = |buffered: (usize, usize, String, Point, String),
+                 comment: Option<String>,
+                 results: &mut Vec<UpdateTask>| {
+        let (start, end, value, pos, key) = buffered;
+        let line = pos.row + 1;
+        let position = Position {
+            start,
+            end,
+            line,
+            column: pos.column + 1,
+        };
+        if let Some(mut task) = create_task(ctx, position, value, comment, key) {
+            task.preceding_comments = collect_preceding_comments(&comment_rows, line);
+            results.push(task);
+        }
+    };
+
     while let Some(m) = matches.next() {
         let mut current_key = String::new();
         for cap in m.captures() {
@@ -379,24 +397,8 @@ pub fn find_tasks_with(
 
                 // If we had a buffered value from a previous match that didn't have a same-line comment,
                 // push it now.
-                if let Some((start, end, value, pos, key)) = last_value.take() {
-                    let task_line = pos.row + 1;
-                    let preceding_comments = collect_preceding_comments(&comment_rows, task_line);
-                    if let Some(mut task) = create_task(
-                        ctx,
-                        Position {
-                            start,
-                            end,
-                            line: task_line,
-                            column: pos.column + 1,
-                        },
-                        value,
-                        None,
-                        key,
-                    ) {
-                        task.preceding_comments = preceding_comments;
-                        results.push(task);
-                    }
+                if let Some(buffered) = last_value.take() {
+                    flush(buffered, None, &mut results);
                 }
 
                 // GitHub step inputs (`with: { image: … }`) are parameters of the
@@ -444,70 +446,18 @@ pub fn find_tasks_with(
                     current_key.clone(),
                 ));
             } else if Some(cap.index) == comment_idx {
-                if let Some((start, end, value, pos, key)) = last_value.take() {
-                    let comment_node = cap.node;
-                    let task_line = pos.row + 1;
-                    let preceding_comments = collect_preceding_comments(&comment_rows, task_line);
-                    // Check if the comment is on the same line as the buffered value.
-                    if comment_node.start_position().row == pos.row {
-                        let comment_text =
-                            comment_node.utf8_text(content).unwrap_or("").to_string();
-                        if let Some(mut task) = create_task(
-                            ctx,
-                            Position {
-                                start,
-                                end,
-                                line: task_line,
-                                column: pos.column + 1,
-                            },
-                            value,
-                            Some(comment_text),
-                            key,
-                        ) {
-                            task.preceding_comments = preceding_comments;
-                            results.push(task);
-                        }
-                    } else {
-                        // The comment is on a different line, so the buffered value has no comment.
-                        if let Some(mut task) = create_task(
-                            ctx,
-                            Position {
-                                start,
-                                end,
-                                line: task_line,
-                                column: pos.column + 1,
-                            },
-                            value,
-                            None,
-                            key,
-                        ) {
-                            task.preceding_comments = preceding_comments;
-                            results.push(task);
-                        }
-                    }
+                if let Some(buffered) = last_value.take() {
+                    // Only a comment on the same line as the value belongs to it.
+                    let comment = (cap.node.start_position().row == buffered.3.row)
+                        .then(|| cap.node.utf8_text(content).unwrap_or("").to_string());
+                    flush(buffered, comment, &mut results);
                 }
             }
         }
     }
 
-    if let Some((start, end, value, pos, key)) = last_value {
-        let task_line = pos.row + 1;
-        let preceding_comments = collect_preceding_comments(&comment_rows, task_line);
-        if let Some(mut task) = create_task(
-            ctx,
-            Position {
-                start,
-                end,
-                line: task_line,
-                column: pos.column + 1,
-            },
-            value,
-            None,
-            key,
-        ) {
-            task.preceding_comments = preceding_comments;
-            results.push(task);
-        }
+    if let Some(buffered) = last_value {
+        flush(buffered, None, &mut results);
     }
     Ok(results)
 }
@@ -584,7 +534,8 @@ fn create_task(
     comment: Option<String>,
     key: String,
 ) -> Option<UpdateTask> {
-    if key == "include" || key == "project" || key == "template" {
+    // `include:` is only matched to reach its `ref` (see `resolve_gitlab_project`).
+    if key == "include" || key == "template" {
         return None;
     }
     if key == "container"

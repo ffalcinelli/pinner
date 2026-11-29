@@ -72,7 +72,10 @@ src/
 │   └── parser.rs      # AST YAML parsing using tree-sitter-yaml.
 ├── resolver/          # Resolution Layer: Queries remote APIs to translate tags to SHAs.
 │   ├── mod.rs
-│   ├── provider.rs    # RemoteProvider trait, CachedProvider, BaseHttpClient, routing (UnifiedProvider).
+│   ├── provider.rs    # RemoteProvider trait (re-exports the pieces below).
+│   ├── http.rs        # Client defaults, retry/rate-limit middleware, BaseHttpClient, URL safety.
+│   ├── cache.rs       # CachedProvider (moka memory + cacache disk).
+│   ├── routing.rs     # ProviderRegistry and the UnifiedProvider facade.
 │   ├── unified.rs     # Resolver: grouping, concurrency, pin/upgrade candidate selection.
 │   ├── github.rs      # GitHub API client.
 │   ├── gitlab.rs      # GitLab API client.

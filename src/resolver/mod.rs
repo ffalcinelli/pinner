@@ -7,13 +7,16 @@
 
 pub mod azure;
 pub mod bitbucket;
+pub mod cache;
 pub mod circleci;
 pub mod forgejo;
 pub mod github;
 pub mod gitlab;
+pub mod http;
 pub mod osv;
 pub mod provider;
 pub mod registry;
+pub mod routing;
 pub mod unified;
 
 pub use azure::ReqwestAzureProvider;
