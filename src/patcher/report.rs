@@ -365,6 +365,15 @@ fn markdown_cell(s: &str) -> String {
     s.replace('|', "\\|")
 }
 
+/// JSON report: the serialized [`VerificationResult`](crate::core::VerificationResult).
+pub fn render_json(
+    result: &crate::core::VerificationResult,
+) -> Result<String, crate::error::PinnerError> {
+    serde_json::to_string_pretty(result).map_err(|e| {
+        crate::error::PinnerError::Api(format!("Failed to serialize JSON output: {}", e))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,15 +1,15 @@
 - id: pinner-verify
   name: pinner-verify
-  description: Verify that all GitHub Actions are pinned to a commit SHA.
+  description: Verify that CI dependencies (actions, images, includes, orbs) are pinned to immutable hashes.
   entry: pinner verify
   language: rust
-  files: ^\.github/workflows/.*\.ya?ml$
+  files: ^(\.github/(workflows|actions)/.*|action|\.gitlab-ci|bitbucket-pipelines|\.circleci/config|\.forgejo/workflows/.*|\.gitea/workflows/.*|azure-pipelines|buildspec)\.ya?ml$
   pass_filenames: false
 
 - id: pinner-pin
   name: pinner-pin
-  description: Automatically pin GitHub Actions to commit SHAs.
+  description: Automatically pin CI dependencies to immutable hashes.
   entry: pinner pin --yes
   language: rust
-  files: ^\.github/workflows/.*\.ya?ml$
+  files: ^(\.github/(workflows|actions)/.*|action|\.gitlab-ci|bitbucket-pipelines|\.circleci/config|\.forgejo/workflows/.*|\.gitea/workflows/.*|azure-pipelines|buildspec)\.ya?ml$
   pass_filenames: false

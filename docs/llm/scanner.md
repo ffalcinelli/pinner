@@ -10,8 +10,9 @@ The scanner recursively walks target paths looking for workflow configurations. 
 
 1.  **Ignore Patterns**: Uses the `ignore` crate (specifically `WalkBuilder` and `OverrideBuilder`) to respect `.gitignore` rules and process custom ignore lists configured in `.pinner.toml` or CLI args.
 2.  **YAML File Filtering**: Filters files matching `.yml` or `.yaml` extensions.
-3.  **Deduplication & Stable Order**: Each file is queued once, by canonical path, even when inputs overlap (a directory plus a file inside it, or `wf` and `./wf`). The first spelling is the one kept. Parsing the same file twice would yield duplicate tasks at the same offsets. Traversal is sorted by file name, so tasks, reports and diffs come out in the same order on every run.
-4.  **Parallel Parsing via Rayon**:
+3.  **Hidden Entries**: The walker sets `hidden(false)`, since CI configuration lives in dot-directories and dot-files (`.github/`, `.gitlab-ci.yml`, `.circleci/`) and the default filter would skip them whenever a parent directory is passed (`-w .`). Only `.git` is excluded.
+4.  **Deduplication & Stable Order**: Each file is queued once, by canonical path, even when inputs overlap (a directory plus a file inside it, or `wf` and `./wf`). The first spelling is the one kept. Parsing the same file twice would yield duplicate tasks at the same offsets. Traversal is sorted by file name, so tasks, reports and diffs come out in the same order on every run.
+5.  **Parallel Parsing via Rayon**:
     *   To keep the async tokio runtime responsive, directory walking and parsing run inside a `tokio::task::spawn_blocking` pool.
     *   Paths are parsed concurrently using `Rayon` (`into_par_iter`).
     *   **Thread-Local Parsers**: Tree-Sitter parsers are not thread-safe. To prevent expensive instantiation and lock contention, a thread-local parser (`static PARSER: RefCell<TSParser>`) is maintained and reset for each file.
@@ -25,7 +26,7 @@ The scanner recursively walks target paths looking for workflow configurations. 
 ### Tree-Sitter AST Query
 
 The `USES_QUERY` static query captures:
-1.  Standard key-value pairs (`block_mapping_pair`) where the key matches any of the dependency triggers (`uses`, `image`, `pipe`, `include`, `ref`, `task`, `template`, `bundle`, `container`).
+1.  Standard key-value pairs where the key matches any of the dependency triggers (`uses`, `image`, `pipe`, `include`, `ref`, `task`, `template`, `bundle`, `container`). Both block pairs (`block_mapping_pair`) and flow pairs (`flow_pair`, as in `- { uses: a/b@v1 }`) are matched, and keys may be plain or quoted (`"uses":`). The query below is abridged; see `USES_QUERY` in `parser.rs`.
 2.  CircleCI nested `orbs` declarations (nested map parser).
 3.  Line comments (`comment`), which are matched with preceding values to preserve comments.
 
@@ -92,9 +93,11 @@ Each provider activates parsing rules for specific YAML keys:
 `create_task` splits each value into a dependency name and a tag:
 *   `name@ref` splits on `@`; otherwise the last `:` after the final `/` separates an image tag (so `localhost:5000/app` keeps its port).
 *   **Image tag + digest**: For image keys (`image`, `container`, or `docker://` values), `alpine:3.20@sha256:…` yields the name `alpine`, the digest as `current_tag`, and `3.20` as `UpdateTask::image_tag`. `logical_tag()` falls back to `image_tag` when there is no version comment, and the patcher keeps the inline layout.
+*   **Scalars only** (`scalar_value`): the captured value must be a plain or quoted scalar, looking through any anchor (`&name`) or tag. Offsets come from that scalar, so an anchor is never rewritten. Mappings, sequences, aliases, block scalars (`|`, `>`) and tagged sequences such as GitLab's `!reference [...]` are skipped. The exception is `image: { name: ruby:3, entrypoint: [...] }` (GitLab, Bitbucket), where the `name` entry is used.
+*   **Context**: GitHub/Forgejo/Gitea step inputs (`with: { image: … }`) are parameters of an action, not dependencies, and are skipped. Azure `template:` references are never tasks (they are pinned through `resources.repositories`). Files of unknown provider only consider `uses`, `image`, `container`, `pipe`, `orbs` and `bundle`; `ref`, `task` and `template` are too generic there.
 *   **Skipped values**: Local actions (`./…`) and templated values containing `$`, `{` or `}` (`${{ matrix.image }}`, `$CI_REGISTRY_IMAGE`, `{{ .Values.image }}`) are ignored, since they are resolved by the CI system at run time and cannot be pinned statically.
 
-Pinned-reference detection is shared through `core::is_git_sha`, `is_oci_digest`, `is_hash_ref` and `is_immutable_ref` (`src/core/dependency.rs`). CircleCI orbs count as pinned unless they use the `volatile` channel.
+Pinned-reference detection is shared through `core::is_git_sha`, `is_oci_digest`, `is_hash_ref` and `is_immutable_ref` (`src/core/dependency.rs`). CircleCI orbs count as pinned only at a full `X.Y.Z` version (`is_full_version`); partial versions, `volatile` and `dev:` orbs are mutable.
 
 ---
 
@@ -109,7 +112,7 @@ include:
     file: '/templates/ci.yml'
 ```
 
-When parsing the `ref` key, the parser looks up its sibling nodes in the AST to fetch the `project` key value. It combines them into a virtual dependency format: `my-group/my-project@v1.0.0` with `ref` as the parsing key. This allows the resolver to treat it as a standard repository action.
+When parsing the `ref` key, the parser looks up its sibling nodes in the AST to fetch the `project` key value. This only happens inside an `include:` entry; any other `ref` (for example `needs: [{ project, job, ref }]`, where GitLab looks artifacts up by ref name) is not a dependency and is skipped. It combines them into a virtual dependency format: `my-group/my-project@v1.0.0` with `ref` as the parsing key. This allows the resolver to treat it as a standard repository action.
 
 ---
 

@@ -9,37 +9,80 @@
 
 use crate::error::PinnerError;
 use crate::pipeline::Pipeline;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Helper to execute a local Git command synchronously and capture stdout.
-/// Returns a `PinnerError` if execution fails or if the command returns a non-zero exit code.
-fn run_git(args: &[&str]) -> Result<String, PinnerError> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .output()
-        .map_err(|e| PinnerError::Git(format!("Failed to execute git: {}", e)))?;
-    if !output.status.success() {
-        return Err(PinnerError::Git(format!(
-            "git {} failed: {} {}",
-            args.first().unwrap_or(&""),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )));
+/// Runs git commands in one repository.
+struct Git {
+    root: PathBuf,
+}
+
+impl Git {
+    /// Opens the repository containing `dir`.
+    fn containing(dir: &Path) -> Result<Self, PinnerError> {
+        let root = Git {
+            root: dir.to_path_buf(),
+        }
+        .run(&["rev-parse", "--show-toplevel"])?;
+        Ok(Git {
+            root: PathBuf::from(root),
+        })
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+
+    /// Executes a git command and captures stdout. Returns a `PinnerError` if git
+    /// cannot run or exits with a non-zero status.
+    fn run(&self, args: &[&str]) -> Result<String, PinnerError> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .output()
+            .map_err(|e| PinnerError::Git(format!("Failed to execute git: {}", e)))?;
+        if !output.status.success() {
+            return Err(PinnerError::Git(format!(
+                "git {} failed: {} {}",
+                args.first().unwrap_or(&""),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
 }
 
-/// A drop guard that automatically restores the original git branch
-/// when the guard goes out of scope (e.g. on early returns or failures).
-struct BranchGuard {
-    original_branch: String,
+/// The repository `pr-create` works in: the one containing the first workflow
+/// path, so `-w ../other-repo/.github` commits and pushes in that repository.
+fn repository_for(paths: &[PathBuf]) -> Result<Git, PinnerError> {
+    let dir = match paths.first() {
+        Some(p) if p.is_dir() => p.clone(),
+        Some(p) => p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        None => PathBuf::from("."),
+    };
+    Git::containing(&dir)
 }
 
-impl Drop for BranchGuard {
+/// What was checked out before `pr-create` switched branches.
+enum Checkout {
+    Branch(String),
+    /// A detached HEAD at this commit.
+    Detached(String),
+}
+
+/// A drop guard that automatically restores the original checkout when it goes
+/// out of scope (e.g. on early returns or failures).
+struct BranchGuard<'a> {
+    git: &'a Git,
+    original: Checkout,
+}
+
+impl Drop for BranchGuard<'_> {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("git")
-            .args(["switch", "--", &self.original_branch])
-            .output();
+        let _ = match &self.original {
+            Checkout::Branch(branch) => self.git.run(&["switch", "--", branch]),
+            Checkout::Detached(commit) => self.git.run(&["switch", "--detach", commit]),
+        };
     }
 }
 
@@ -118,6 +161,15 @@ fn parse_git_remote(url: &str) -> Option<(String, String, String)> {
     }
 }
 
+/// Reads the web URL of a created Pull/Merge Request from the API response.
+async fn created_url(resp: reqwest::Response, field: &str) -> String {
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get(field).and_then(|u| u.as_str()).map(String::from))
+        .unwrap_or_else(|| "(no URL returned)".to_string())
+}
+
 impl Pipeline {
     /// Automatically commits pinning changes, pushes to a new branch, and creates a Pull Request / Merge Request.
     ///
@@ -130,8 +182,11 @@ impl Pipeline {
         message: &str,
         remote: &PrRemote,
     ) -> Result<(), PinnerError> {
+        let quiet = self.patcher.formatter.quiet;
+        let git = repository_for(paths)?;
+
         // 1. Refuse to run over local changes, which would end up in the commit.
-        let dirty = run_git(&["status", "--porcelain", "--untracked-files=no"])?;
+        let dirty = git.run(&["status", "--porcelain", "--untracked-files=no"])?;
         if !dirty.is_empty() {
             return Err(PinnerError::Git(format!(
                 "pr-create needs a clean working tree, but tracked files have changes. Commit or stash them first:\n{}",
@@ -139,21 +194,45 @@ impl Pipeline {
             )));
         }
 
-        // 2. Store the original branch to switch back later
-        let original_branch = run_git(&["branch", "--show-current"])?;
-        let _guard = BranchGuard { original_branch };
+        // 2. A branch that already exists is never reset: it may hold unrelated work.
+        if git
+            .run(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}", branch),
+            ])
+            .is_ok()
+        {
+            return Err(PinnerError::Git(format!(
+                "Branch {} already exists. Delete it or choose another name with --branch",
+                branch
+            )));
+        }
 
-        // 3. Perform pinning first
+        // 3. Remember the original checkout to switch back later
+        let original = match git.run(&["branch", "--show-current"])? {
+            b if b.is_empty() => Checkout::Detached(git.run(&["rev-parse", "HEAD"])?),
+            b => Checkout::Branch(b),
+        };
+        let _guard = BranchGuard {
+            git: &git,
+            original,
+        };
+
+        // 4. Perform pinning first
         self.pin(paths).await?;
 
-        // 4. The tree was clean, so every modified tracked file was changed by pinner.
-        if run_git(&["diff", "--name-only"])?.is_empty() {
-            println!("No changes detected. Pull Request is not needed.");
+        // 5. The tree was clean, so every modified tracked file was changed by pinner.
+        if git.run(&["diff", "--name-only"])?.is_empty() {
+            if !quiet {
+                println!("No changes detected. Pull Request is not needed.");
+            }
             return Ok(());
         }
 
-        // 5. Get remote origin info
-        let remote_url = run_git(&["remote", "get-url", "origin"])?;
+        // 6. Get remote origin info
+        let remote_url = git.run(&["remote", "get-url", "origin"])?;
         let (host, owner, repo) = parse_git_remote(&remote_url).ok_or_else(|| {
             PinnerError::Git(format!(
                 "Failed to parse git remote origin URL: {}",
@@ -161,24 +240,27 @@ impl Pipeline {
             ))
         })?;
 
-        // 6. Detect base branch
-        let target_branch = run_git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])
+        // 7. Detect base branch
+        let target_branch = git
+            .run(&["rev-parse", "--abbrev-ref", "origin/HEAD"])
             .ok()
             .and_then(|s| s.strip_prefix("origin/").map(|s| s.to_string()))
             .unwrap_or_else(|| "main".to_string());
 
-        // 7. Checkout to the new branch
-        run_git(&["switch", "-C", branch])?;
+        // 8. Checkout to the new branch
+        git.run(&["switch", "-c", branch])?;
 
-        // 8. Stage pinner's changes (tracked files only) and commit
-        run_git(&["add", "--update"])?;
-        run_git(&["commit", "-m", message])?;
+        // 9. Stage pinner's changes (tracked files only) and commit
+        git.run(&["add", "--update"])?;
+        git.run(&["commit", "-m", message])?;
 
-        // 9. Push branch, without overwriting commits pinner has not seen
-        run_git(&["push", "origin", "--force-with-lease", "--", branch])?;
+        // 10. Push branch, without overwriting commits pinner has not seen
+        git.run(&["push", "origin", "--force-with-lease", "--", branch])?;
 
-        // 10. API Request to open PR
-        let client = reqwest::Client::new();
+        // 11. API Request to open PR
+        let client = crate::resolver::provider::http_client_builder()
+            .build()
+            .map_err(|e| PinnerError::Api(format!("Failed to build HTTP client: {}", e)))?;
         let is_github = host.contains("github.com") || api_serves_host(&remote.github_url, &host);
         let is_gitlab = host.contains("gitlab.com") || api_serves_host(&remote.gitlab_url, &host);
 
@@ -205,7 +287,6 @@ impl Pipeline {
                 .post(&pr_url)
                 .header("Authorization", format!("Bearer {}", token))
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "pinner")
                 .json(&payload)
                 .send()
                 .await
@@ -221,7 +302,10 @@ impl Pipeline {
                 )));
             }
 
-            println!("GitHub Pull Request successfully created!");
+            let url = created_url(resp, "html_url").await;
+            if !quiet {
+                println!("GitHub Pull Request successfully created: {}", url);
+            }
         } else if is_gitlab {
             let token = require_token(
                 &remote.gitlab_token,
@@ -229,7 +313,8 @@ impl Pipeline {
             )?;
 
             let project_path = format!("{}/{}", owner, repo);
-            let encoded_project_path = project_path.replace('/', "%2F");
+            let encoded_project_path =
+                crate::resolver::provider::encode_path_segment(&project_path);
             let pr_url = format!(
                 "{}/api/v4/projects/{}/merge_requests",
                 remote.gitlab_url.trim_end_matches('/'),
@@ -245,7 +330,6 @@ impl Pipeline {
             let resp = client
                 .post(&pr_url)
                 .header("PRIVATE-TOKEN", token)
-                .header("User-Agent", "pinner")
                 .json(&payload)
                 .send()
                 .await
@@ -261,7 +345,10 @@ impl Pipeline {
                 )));
             }
 
-            println!("GitLab Merge Request successfully created!");
+            let url = created_url(resp, "web_url").await;
+            if !quiet {
+                println!("GitLab Merge Request successfully created: {}", url);
+            }
         } else {
             return Err(PinnerError::Unsupported(format!(
                 "Opening a Pull/Merge Request is not supported for remote host {}; pass --github-url or --gitlab-url if it is a GitHub Enterprise or self-hosted GitLab instance",
@@ -330,6 +417,63 @@ mod tests {
                 false,
             ),
         )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_pr_create_refuses_existing_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        init_repo("uses: actions/checkout@v3\n");
+        git(&["branch", "pinner/taken"]);
+
+        let pipeline = test_pipeline(crate::resolver::provider::MockRemoteProvider::new());
+        let err = pipeline
+            .pr_create(
+                &[PathBuf::from("action.yml")],
+                "pinner/taken",
+                "msg",
+                &github_remote("http://127.0.0.1:9"),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_pr_create_restores_detached_head_and_uses_workflow_repo() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        {
+            let _guard = crate::TestCwdGuard::new(&repo);
+            init_repo("uses: actions/checkout@v3\n");
+            let head = git(&["rev-parse", "HEAD"]);
+            git(&["switch", "--detach", head.trim()]);
+        }
+        // Run from outside the repository: git must operate where the workflows are.
+        let _guard = crate::TestCwdGuard::new(outer.path());
+
+        let mut remote = crate::resolver::provider::MockRemoteProvider::new();
+        remote
+            .expect_get_commit_sha()
+            .returning(|_, _, _| Ok(crate::core::DependencyRef::GitSha("a".repeat(40))));
+        // There is no origin remote, so the run fails after committing...
+        let err = test_pipeline(remote)
+            .pr_create(
+                &[repo.join("action.yml")],
+                "pinner/new",
+                "msg",
+                &github_remote("http://127.0.0.1:9"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PinnerError::Git(_)), "{err}");
+
+        // ...and the detached HEAD is restored.
+        let _guard = crate::TestCwdGuard::new(&repo);
+        assert_eq!(git(&["branch", "--show-current"]).trim(), "");
     }
 
     #[tokio::test]
@@ -695,16 +839,8 @@ mod tests {
             .output()
             .unwrap();
 
-        // Push should fail because it doesn't match dummy bare repo, but wait!
-        // If we set the push command to push to upstream dummy repo:
-        // Wait, parse_git_remote extracts owner/repo from remote URL.
-        // If we have origin URL as "git@github.com:owner/repo.git", we can run pr_create!
-        // But wait! If we do `git push origin <branch>`, git will try to push to `git@github.com:owner/repo.git`, which might fail if there's no internet/ssh access or credentials.
-        // Wait! How do we make git push succeed?
-        // In git, we can add a push URL to origin that overrides the fetch URL!
-        // `git remote set-url --push origin /path/to/upstream`
-        // Oh my god! This is incredibly brilliant! Git will parse the fetch URL `git@github.com:owner/repo.git` (so owner/repo = owner/repo), but it will actually push to the local `/path/to/upstream` dummy repository!
-        // This is absolute wizardry!
+        // owner/repo is parsed from the fetch URL, while a separate push URL sends the
+        // branch to the local bare repository, so the test needs no network.
         std::process::Command::new("git")
             .args([
                 "remote",

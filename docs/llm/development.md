@@ -26,10 +26,13 @@ cargo build
 cargo run -- --workflows .github/workflows pin
 
 # Run all unit and integration tests
-cargo test
+cargo test --locked --all-targets --all-features
 
-# Run linter checks
-cargo clippy -- -D warnings
+# Run linter checks (same flags as CI)
+cargo clippy --locked --all-targets --all-features -- -D warnings
+
+# Benchmarks of scanning, parsing and patching (offline)
+cargo bench --bench pinner_bench --bench formatter_bench
 
 # Check code formatting
 cargo fmt -- --check
@@ -40,7 +43,11 @@ cargo fmt -- --check
 *   **Pre-push hook**: Executes `cargo clippy` and `cargo audit` to detect dependency vulnerabilities.
 
 ### Continuous Integration (`.github/workflows/ci.yml`)
-*   **`build_and_test`**: Runs formatting, clippy, tests, `cargo deny check bans licenses sources`, and tarpaulin coverage on every push and PR to `main`.
+*   **`build_and_test`**: Runs formatting, clippy and tests (both `--locked`), `pinner verify` on its own workflows, `cargo deny check bans licenses sources`, and tarpaulin coverage on every push and PR to `main`.
+*   **`test_other_platforms`**: Runs the test suite on macOS and Windows, since release binaries are built for both.
+*   **`msrv`**: Runs `cargo check --locked` with the minimum supported Rust version (1.90, `rust-version` in `Cargo.toml`).
+*   **Release** (`release.yml`): A `test` job (clippy + tests) must pass before the GitHub release is created. Each archive is published with a `<asset>.sha256` checksum, which `install.sh`/`install.ps1` verify.
+*   Every job has a `timeout-minutes` limit, and all actions are pinned by SHA.
 *   **`advisories`**: Runs `cargo deny check advisories` against the RustSec database as a separate job, on every push and PR and on a daily schedule. A newly published advisory fails only this job, so test and coverage results still report. Ignored advisories live in `deny.toml` (and `.cargo/audit.toml` for the local `cargo audit` hook); keep both lists in sync.
 *   **Dependabot**: Minor and patch Cargo updates are grouped into one weekly PR, and GitHub Actions updates into another. Major Cargo bumps open their own PRs.
 
@@ -80,7 +87,9 @@ Releases are automated using `scripts/release.sh`, which performs end-to-end ver
 *   **Mockito HTTP Mocks**: Starts standard async servers using `mockito::Server::new_async()`. The mock server URLs are injected into the CLI configuration args (e.g. `--github-url`) to redirect remote requests.
 *   **Sandbox Isolation**: Uses the `tempfile::tempdir` crate to create temporary workspace environments, avoiding interference with actual system configuration files.
 *   **Sequential Run**: Integration tests are annotated with `#[serial_test::serial]` to prevent port conflicts or overlapping resources during async execution.
-*   **Hermetic Configuration**: Unit tests never read global configuration (unless `PINNER_TEST_ALLOW_GLOBAL` is set). Integration tests set `PINNER_NO_GLOBAL_CONFIG=1` so a developer's `~/.config/pinner/config.toml` cannot change results. Do the same in new tests that call `pinner::run`.
+*   **Hermetic Configuration**: Unit tests never read global configuration; `Config::load_files` takes explicit paths, so file merging is tested without touching `HOME` or `XDG_*` (which `dirs` ignores on Windows). Integration tests set `PINNER_NO_GLOBAL_CONFIG=1` and run inside a `TestCwdGuard` temp directory, so neither a developer's `~/.config/pinner/config.toml` nor this repository's own `.pinner.toml` can change results. Do the same in new tests that call `pinner::run`.
+*   **Binary Tests**: `tests/cli.rs` runs the built binary through its `pinner()` helper, which sets the working directory, disables global config, redirects the cache and `HOME`, and removes provider tokens from the environment.
+*   **No Network**: Tests never reach real hosts. Use `mockito`, or `http://127.0.0.1:9` when a refused connection is needed. The suite passes with only loopback networking: `unshare -rn sh -c 'ip link set lo up && cargo test --offline --all-targets'`.
 
 ---
 

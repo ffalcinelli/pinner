@@ -1,5 +1,6 @@
 use colored::Colorize;
 use dialoguer::Confirm;
+use std::io::IsTerminal;
 use std::path::Path;
 
 /// Trait for user interactions during the patching process.
@@ -8,11 +9,25 @@ use std::path::Path;
 /// non-interactive CI, or automated testing).
 pub trait UserInterface: Send + Sync {
     /// Asks the user for confirmation before applying a patch to a file.
-    fn confirm_patch(&self, path: &Path) -> bool;
+    ///
+    /// Returns an error when no answer can be obtained (e.g. no terminal is
+    /// attached), so a non-interactive run never silently skips every file.
+    fn confirm_patch(&self, path: &Path) -> Result<bool, crate::error::PinnerError>;
+    /// Returns true if patches may be applied without asking (`--yes`). Quiet
+    /// mode and machine-readable formats cannot show a prompt, so they write
+    /// changes only when this is true.
+    fn auto_confirm(&self) -> bool;
     /// Reports success after updating a file.
     fn report_success(&self, path: &Path);
     /// Reports that a file was skipped (user declined confirmation).
     fn report_skipped(&self, path: &Path);
+    /// Asks the user to pick items from a list (all preselected) and returns the
+    /// indexes chosen. Errors when no answer can be obtained.
+    fn select_items(
+        &self,
+        prompt: &str,
+        items: &[String],
+    ) -> Result<Vec<usize>, crate::error::PinnerError>;
     /// Interactively prompts the user to select which upgrades to apply.
     fn prompt_upgrade(
         &self,
@@ -34,9 +49,15 @@ impl ConsoleUi {
 }
 
 impl UserInterface for ConsoleUi {
-    fn confirm_patch(&self, path: &Path) -> bool {
+    fn confirm_patch(&self, path: &Path) -> Result<bool, crate::error::PinnerError> {
         if self.yes {
-            return true;
+            return Ok(true);
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(crate::error::PinnerError::Prompt(format!(
+                "cannot ask whether to apply changes to {} without a terminal",
+                path.display()
+            )));
         }
 
         Confirm::new()
@@ -47,7 +68,33 @@ impl UserInterface for ConsoleUi {
             ))
             .default(false)
             .interact()
-            .unwrap_or(false)
+            .map_err(|e| crate::error::PinnerError::Prompt(e.to_string()))
+    }
+
+    fn auto_confirm(&self) -> bool {
+        self.yes
+    }
+
+    fn select_items(
+        &self,
+        prompt: &str,
+        items: &[String],
+    ) -> Result<Vec<usize>, crate::error::PinnerError> {
+        if self.yes {
+            return Ok((0..items.len()).collect());
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(crate::error::PinnerError::Prompt(format!(
+                "cannot ask \"{}\" without a terminal",
+                prompt
+            )));
+        }
+        dialoguer::MultiSelect::new()
+            .with_prompt(prompt)
+            .items(items)
+            .defaults(&vec![true; items.len()])
+            .interact()
+            .map_err(|e| crate::error::PinnerError::Prompt(e.to_string()))
     }
 
     fn report_success(&self, _path: &Path) {
@@ -67,9 +114,10 @@ impl UserInterface for ConsoleUi {
             return Ok(results);
         }
 
-        // Filter out results where new_tag is None (no upgrade available)
-        // or new_tag matches old_tag
-        results.retain(|r| r.new_tag.is_some() && r.new_tag != r.old_tag);
+        // Keep only results that change the reference written in the file. Comparing
+        // tags would hide orb upgrades (no tag), digest refreshes of the same tag and
+        // `commit`-strategy upgrades, and would list pinned no-ops.
+        results.retain(|r| r.task.current_tag.as_deref() != Some(r.new_sha.to_string().as_str()));
 
         if results.is_empty() {
             println!(
@@ -81,8 +129,13 @@ impl UserInterface for ConsoleUi {
 
         let mut items = Vec::new();
         for r in &results {
-            let old = r.old_tag.as_deref().unwrap_or("latest");
-            let new = r.new_tag.as_deref().unwrap_or("unknown");
+            let old = r
+                .task
+                .logical_tag()
+                .or_else(|| r.old_tag.clone())
+                .unwrap_or_else(|| "latest".to_string());
+            let new_sha = r.new_sha.to_string();
+            let new = r.new_tag.as_deref().unwrap_or(&new_sha);
             items.push(format!(
                 "{}@{} -> {} ({})",
                 r.action.to_string().yellow(),
@@ -116,8 +169,24 @@ pub struct TestUi {
 
 #[cfg(test)]
 impl UserInterface for TestUi {
-    fn confirm_patch(&self, _path: &Path) -> bool {
+    fn confirm_patch(&self, _path: &Path) -> Result<bool, crate::error::PinnerError> {
+        Ok(self.response)
+    }
+
+    fn auto_confirm(&self) -> bool {
         self.response
+    }
+
+    fn select_items(
+        &self,
+        _prompt: &str,
+        items: &[String],
+    ) -> Result<Vec<usize>, crate::error::PinnerError> {
+        Ok(if self.response {
+            (0..items.len()).collect()
+        } else {
+            Vec::new()
+        })
     }
 
     fn report_success(&self, _path: &Path) {}
@@ -139,7 +208,9 @@ mod tests {
     #[test]
     fn test_console_ui_confirm_patch_yes() {
         let ui = ConsoleUi::new(true);
-        assert!(ui.confirm_patch(Path::new("dummy.yaml")));
+        assert!(ui.confirm_patch(Path::new("dummy.yaml")).unwrap());
+        assert!(ui.auto_confirm());
+        assert!(!ConsoleUi::new(false).auto_confirm());
     }
 
     #[test]
@@ -165,13 +236,17 @@ mod tests {
     #[test]
     fn test_console_ui_prompt_upgrade_no_updates() {
         let ui = ConsoleUi::new(true);
+        // Already pinned to the resolved commit: nothing to upgrade.
         let results = vec![UpdateResult {
-            task: UpdateTask::default(),
+            task: UpdateTask {
+                current_tag: Some("hash1".to_string()),
+                ..Default::default()
+            },
             action: DependencyName::from("actions/checkout"),
             path: PathBuf::from("dummy.yaml"),
-            old_tag: Some("v3".to_string()),
+            old_tag: Some("hash1".to_string()),
             new_sha: DependencyRef::GitSha("hash1".to_string()),
-            new_tag: Some("v3".to_string()), // same tag
+            new_tag: Some("v3".to_string()),
         }];
         let res = ui.prompt_upgrade(results).unwrap();
         assert!(res.is_empty());

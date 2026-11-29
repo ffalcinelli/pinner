@@ -11,6 +11,12 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 use std::process::ExitCode;
 
+/// Exit status when `verify` finds dependencies that fail verification.
+const EXIT_VERIFICATION_FAILED: u8 = 1;
+/// Exit status for every other error (bad configuration, network or I/O failures),
+/// so CI can tell "the workflows are not pinned" from "pinner could not run".
+const EXIT_ERROR: u8 = 2;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -22,23 +28,29 @@ async fn main() -> ExitCode {
                 "{} Fix the configuration file or PINNER_* environment variable named above.",
                 "hint:".blue()
             );
-            return ExitCode::FAILURE;
+            return ExitCode::from(EXIT_ERROR);
         }
     };
     let cli = config.clone().merge_with_cli(cli);
     let implicit_workflows = cli.workflows.is_empty();
+    let quiet = cli.quiet;
 
     if let Err(e) = run_app(cli, config).await {
         let pinner_error = e.root_cause().downcast_ref::<PinnerError>();
 
-        // Verification failures have already printed their details.
-        if !matches!(pinner_error, Some(PinnerError::VerificationFailed(_))) {
-            eprintln!("{} {:#}", "error:".red().bold(), e);
-            if let Some(hint) = pinner_error.and_then(|pe| error_hint(pe, implicit_workflows)) {
-                eprintln!("{} {}", "hint:".blue(), hint);
+        // Verification failures have already printed their report, except in quiet
+        // mode, where a one-line reason still says why a commit or build was blocked.
+        if let Some(PinnerError::VerificationFailed(_)) = pinner_error {
+            if quiet {
+                eprintln!("{} {}", "error:".red().bold(), e);
             }
+            return ExitCode::from(EXIT_VERIFICATION_FAILED);
         }
-        return ExitCode::FAILURE;
+        eprintln!("{} {:#}", "error:".red().bold(), e);
+        if let Some(hint) = pinner_error.and_then(|pe| error_hint(pe, implicit_workflows)) {
+            eprintln!("{} {}", "hint:".blue(), hint);
+        }
+        return ExitCode::from(EXIT_ERROR);
     }
     ExitCode::SUCCESS
 }
@@ -79,15 +91,6 @@ pub async fn run_app(cli: Cli, config: pinner::config::Config) -> anyhow::Result
         .try_init()
         .ok();
 
-    let disk_cache = if cli.no_cache {
-        None
-    } else {
-        dirs::cache_dir().map(|mut p| {
-            p.push("pinner");
-            p
-        })
-    };
-
     let provider =
         pinner::resolver::UnifiedProvider::new(pinner::resolver::UnifiedProviderConfig {
             github_url: cli.github_url.clone(),
@@ -100,10 +103,9 @@ pub async fn run_app(cli: Cli, config: pinner::config::Config) -> anyhow::Result
             forgejo_token: cli.forgejo_token.clone(),
             circleci_url: cli.circleci_url.clone(),
             circleci_token: cli.circleci_token.clone(),
-            disk_cache_path: disk_cache,
-            offline: cli.offline,
         })?;
     let registry = OciRegistryProvider::new(cli.oci_username.clone(), cli.oci_password.clone())
+        .with_credential_registry(cli.oci_registry.clone())
         .with_offline(cli.offline);
 
     // Determine the workflows directory to process

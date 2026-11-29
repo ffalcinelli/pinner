@@ -1,6 +1,6 @@
 use crate::core::{BranchName, DependencyName, DependencyRef};
 use crate::error::PinnerError;
-use crate::resolver::provider::{BaseHttpClient, RemoteProvider};
+use crate::resolver::provider::{encode_path_segment, BaseHttpClient, RemoteProvider};
 use async_trait::async_trait;
 use serde::Deserialize;
 
@@ -24,68 +24,47 @@ impl RemoteProvider for ReqwestGitLabProvider {
         tag: &str,
         _key: &str,
     ) -> Result<DependencyRef, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
+        #[derive(Deserialize)]
+        struct GitLabCommit {
+            id: String,
+        }
+
         let url = format!(
             "{}/api/v4/projects/{}/repository/commits/{}",
-            self.base.base_url, project_id, tag
+            self.base.base_url,
+            encode_path_segment(&action.0),
+            encode_path_segment(tag)
         );
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            #[derive(Deserialize)]
-            struct GitLabCommit {
-                id: String,
-            }
-            let res: GitLabCommit = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(DependencyRef::from(res.id))
-        } else {
-            Err(self.base.handle_error(resp, action).await)
+        match self.base.get_json::<GitLabCommit>(&url, action).await? {
+            Some(commit) => Ok(DependencyRef::from(commit.id)),
+            None => Err(self.base.ref_not_found(action, tag)),
         }
     }
 
     async fn get_latest_release(
         &self,
         action: &DependencyName,
-        _key: &str,
+        key: &str,
     ) -> Result<String, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
-        let url = format!(
-            "{}/api/v4/projects/{}/releases",
-            self.base.base_url, project_id
-        );
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            #[derive(Deserialize)]
-            struct GitLabRelease {
-                tag_name: String,
-            }
-            let releases: Vec<GitLabRelease> = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            if let Some(rel) = releases.first() {
-                return Ok(rel.tag_name.clone());
-            }
+        #[derive(Deserialize)]
+        struct GitLabRelease {
+            tag_name: String,
+            #[serde(default)]
+            upcoming_release: bool,
         }
 
-        let branch = self.get_default_branch(action, "").await?;
-        Ok(branch.0)
+        // Releases are listed newest first; upcoming releases are not published yet.
+        let url = format!(
+            "{}/api/v4/projects/{}/releases?per_page=20",
+            self.base.base_url,
+            encode_path_segment(&action.0)
+        );
+        let releases: Vec<GitLabRelease> =
+            self.base.get_json(&url, action).await?.unwrap_or_default();
+        match releases.into_iter().find(|r| !r.upcoming_release) {
+            Some(rel) => Ok(rel.tag_name),
+            None => Ok(self.get_default_branch(action, key).await?.0),
+        }
     }
 
     async fn list_tags(
@@ -93,32 +72,22 @@ impl RemoteProvider for ReqwestGitLabProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<Vec<String>, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
-        let url = format!(
-            "{}/api/v4/projects/{}/repository/tags",
-            self.base.base_url, project_id
-        );
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            #[derive(Deserialize)]
-            struct GitLabTag {
-                name: String,
-            }
-            let tags: Vec<GitLabTag> = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(tags.into_iter().map(|t| t.name).collect())
-        } else {
-            Ok(vec![])
+        #[derive(Deserialize)]
+        struct GitLabTag {
+            name: String,
         }
+
+        let url = format!(
+            "{}/api/v4/projects/{}/repository/tags?per_page=100",
+            self.base.base_url,
+            encode_path_segment(&action.0)
+        );
+        let tags: Vec<GitLabTag> = self
+            .base
+            .get_json_pages(&url, action)
+            .await?
+            .unwrap_or_default();
+        Ok(tags.into_iter().map(|t| t.name).collect())
     }
 
     async fn get_default_branch(
@@ -126,30 +95,23 @@ impl RemoteProvider for ReqwestGitLabProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<BranchName, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
-        let url = format!("{}/api/v4/projects/{}", self.base.base_url, project_id);
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
+        #[derive(Deserialize)]
+        struct GitLabProject {
+            default_branch: Option<String>,
+        }
 
-        if resp.status().is_success() {
-            #[derive(Deserialize)]
-            struct GitLabProject {
-                default_branch: Option<String>,
-            }
-            let project: GitLabProject = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(BranchName(
+        let url = format!(
+            "{}/api/v4/projects/{}",
+            self.base.base_url,
+            encode_path_segment(&action.0)
+        );
+        match self.base.get_json::<GitLabProject>(&url, action).await? {
+            // An empty project has no default branch yet.
+            Some(project) => Ok(BranchName(
                 project.default_branch.unwrap_or_else(|| "main".to_string()),
-            ))
-        } else {
-            Ok(BranchName("main".to_string()))
+            )),
+            // An unknown repository has no default branch; the ref lookup reports it.
+            None => Ok(BranchName("main".to_string())),
         }
     }
 }

@@ -7,7 +7,7 @@ branding:
 
 inputs:
   command:
-    description: 'The pinner subcommand to run: verify (default), pin, upgrade, set, export-sbom, scan, init.'
+    description: 'The pinner subcommand to run: verify (default), pin, upgrade, export-sbom, scan.'
     required: false
     default: 'verify'
   workflows:
@@ -63,20 +63,35 @@ inputs:
   ignore:
     description: 'Comma-separated list of actions or images to ignore.'
     required: false
+  version:
+    description: >-
+      pinner release to install (e.g. v0.0.22). Defaults to the version in the
+      Cargo.toml of the action revision you pinned, so pinning the action also
+      pins the binary.
+    required: false
 
 runs:
   using: 'composite'
   steps:
     - name: Install Pinner
       shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
-        if ! command -v pinner &> /dev/null; then
-          echo "Installing pinner..."
-          sh "$GITHUB_ACTION_PATH/../install.sh"
-        else
+        set -euo pipefail
+        if command -v pinner &> /dev/null; then
           echo "pinner is already installed."
+          exit 0
         fi
+        version="$INPUT_VERSION"
+        if [ -z "$version" ]; then
+          version="v$(grep -m1 '^version = ' "$GITHUB_ACTION_PATH/../Cargo.toml" | cut -d '"' -f2)"
+        fi
+        echo "Installing pinner $version..."
+        PINNER_VERSION="$version" sh "$GITHUB_ACTION_PATH/../install.sh"
 
+    # Inputs are passed through the environment and expanded as quoted shell
+    # variables, never interpolated into the script, so they cannot inject code.
     - name: Run Pinner
       shell: bash
       env:
@@ -85,56 +100,52 @@ runs:
         BITBUCKET_TOKEN: ${{ inputs.bitbucket-token }}
         FORGEJO_TOKEN: ${{ inputs.forgejo-token }}
         CIRCLECI_TOKEN: ${{ inputs.circleci-token }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_WORKFLOWS: ${{ inputs.workflows }}
+        INPUT_YES: ${{ inputs.yes }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_OFFLINE: ${{ inputs.offline }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_CHECK_OSV: ${{ inputs.check-osv }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_UPGRADE_STRATEGY: ${{ inputs.upgrade-strategy }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+        INPUT_IGNORE: ${{ inputs.ignore }}
       run: |
-        GLOBAL_ARGS=""
-        CMD_ARGS=""
-        
-        if [ "${{ inputs.yes }}" = "true" ]; then
-          GLOBAL_ARGS="$GLOBAL_ARGS --yes"
-        fi
-        
-        if [ "${{ inputs.dry-run }}" = "true" ]; then
-          GLOBAL_ARGS="$GLOBAL_ARGS --dry-run"
-        fi
-        
-        if [ "${{ inputs.offline }}" = "true" ]; then
-          GLOBAL_ARGS="$GLOBAL_ARGS --offline"
-        fi
-        
-        if [ -n "${{ inputs.workflows }}" ]; then
-          # Split by comma if multiple workflows provided, otherwise pass directly
-          IFS=',' read -ra ADDR <<< "${{ inputs.workflows }}"
-          for path in "${ADDR[@]}"; do
-            GLOBAL_ARGS="$GLOBAL_ARGS --workflows $path"
+        set -euo pipefail
+
+        case "$INPUT_COMMAND" in
+          verify|pin|upgrade|export-sbom|scan) ;;
+          *) echo "::error::Unsupported command '$INPUT_COMMAND'"; exit 1 ;;
+        esac
+
+        args=()
+        [ "$INPUT_YES" = "true" ] && args+=(--yes)
+        [ "$INPUT_DRY_RUN" = "true" ] && args+=(--dry-run)
+        [ "$INPUT_OFFLINE" = "true" ] && args+=(--offline)
+
+        if [ -n "$INPUT_WORKFLOWS" ]; then
+          IFS=',' read -ra paths <<< "$INPUT_WORKFLOWS"
+          for path in "${paths[@]}"; do
+            path="${path#"${path%%[![:space:]]*}"}"
+            path="${path%"${path##*[![:space:]]}"}"
+            [ -n "$path" ] && args+=(--workflows "$path")
           done
         fi
-        
-        if [ -n "${{ inputs.format }}" ]; then
-          GLOBAL_ARGS="$GLOBAL_ARGS --format ${{ inputs.format }}"
-        fi
-        
-        if [ -n "${{ inputs.concurrency }}" ]; then
-          GLOBAL_ARGS="$GLOBAL_ARGS --concurrency ${{ inputs.concurrency }}"
-        fi
-        
-        if [ -n "${{ inputs.ignore }}" ]; then
-          GLOBAL_ARGS="$GLOBAL_ARGS --ignore ${{ inputs.ignore }}"
-        fi
-        
-        CMD="${{ inputs.command }}"
-        if [ "$CMD" = "upgrade" ] || [ "$CMD" = "scan" ]; then
-          if [ -n "${{ inputs.upgrade-strategy }}" ]; then
-            CMD_ARGS="$CMD_ARGS --upgrade-strategy ${{ inputs.upgrade-strategy }}"
-          fi
-        fi
-        if [ "$CMD" = "verify" ]; then
-          if [ "${{ inputs.check-osv }}" = "true" ]; then
-            CMD_ARGS="$CMD_ARGS --check-osv"
-          fi
-          if [ "${{ inputs.strict }}" = "true" ]; then
-            CMD_ARGS="$CMD_ARGS --strict"
-          fi
-        fi
-        
-        echo "Running: pinner $GLOBAL_ARGS $CMD $CMD_ARGS"
-        pinner $GLOBAL_ARGS $CMD $CMD_ARGS
+        [ -n "$INPUT_FORMAT" ] && args+=(--format "$INPUT_FORMAT")
+        [ -n "$INPUT_CONCURRENCY" ] && args+=(--concurrency "$INPUT_CONCURRENCY")
+        [ -n "$INPUT_IGNORE" ] && args+=(--ignore "$INPUT_IGNORE")
+
+        args+=("$INPUT_COMMAND")
+        case "$INPUT_COMMAND" in
+          upgrade|scan)
+            [ -n "$INPUT_UPGRADE_STRATEGY" ] && args+=(--upgrade-strategy "$INPUT_UPGRADE_STRATEGY")
+            ;;
+          verify)
+            [ "$INPUT_CHECK_OSV" = "true" ] && args+=(--check-osv)
+            [ "$INPUT_STRICT" = "true" ] && args+=(--strict)
+            ;;
+        esac
+
+        printf 'Running: pinner'; printf ' %q' "${args[@]}"; printf '\n'
+        pinner "${args[@]}"

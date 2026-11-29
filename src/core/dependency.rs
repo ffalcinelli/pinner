@@ -156,12 +156,32 @@ pub fn is_hash_ref(s: &str) -> bool {
     is_git_sha(s) || s.starts_with("sha256:")
 }
 
+/// Returns true if `tag` is a complete `MAJOR.MINOR.PATCH` version (e.g. `5.1.0`).
+pub fn is_full_version(tag: &str) -> bool {
+    let parts: Vec<&str> = tag.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Returns true if `version` is a full version within the partial orb version
+/// `prefix` (e.g. `5.2.1` is within `5` and `5.2`, but not within `52`).
+pub fn orb_version_matches(prefix: &str, version: &str) -> bool {
+    is_full_version(version)
+        && (version == prefix
+            || version
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.')))
+}
+
 /// Returns true if `tag` is an immutable reference for a dependency declared under `key`.
 ///
-/// Git SHAs and full OCI digests are always immutable. CircleCI orb versions are
-/// immutable once published, except for the special `volatile` channel.
+/// Git SHAs and full OCI digests are always immutable. A CircleCI orb is immutable
+/// only at a full published version (`5.1.0`): partial versions (`5`, `5.1`) float
+/// to the newest matching release, and `volatile` and `dev:*` orbs are mutable.
 pub fn is_immutable_ref(tag: &str, key: &str) -> bool {
-    is_git_sha(tag) || is_oci_digest(tag) || (key == "orbs" && !tag.is_empty() && tag != "volatile")
+    is_git_sha(tag) || is_oci_digest(tag) || (key == "orbs" && is_full_version(tag))
 }
 
 /// Represents a Git branch name.
@@ -239,7 +259,20 @@ mod tests {
         assert!(!is_immutable_ref("sha256:abc", "image"));
         assert!(!is_immutable_ref("v4", "uses"));
         assert!(is_immutable_ref("5.0.0", "orbs"));
+        assert!(!is_immutable_ref("5", "orbs"));
+        assert!(!is_immutable_ref("5.1", "orbs"));
+        assert!(!is_immutable_ref("dev:alpha", "orbs"));
         assert!(!is_immutable_ref("volatile", "orbs"));
         assert!(!is_immutable_ref("", "orbs"));
+    }
+
+    #[test]
+    fn test_orb_version_matches() {
+        assert!(orb_version_matches("5", "5.2.1"));
+        assert!(orb_version_matches("5.2", "5.2.1"));
+        assert!(orb_version_matches("5.2.1", "5.2.1"));
+        assert!(!orb_version_matches("5", "52.0.0"));
+        assert!(!orb_version_matches("5", "6.0.0"));
+        assert!(!orb_version_matches("5", "5.2"));
     }
 }

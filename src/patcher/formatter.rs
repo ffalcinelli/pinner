@@ -7,9 +7,9 @@ use std::fmt::Write;
 
 /// Represents the summary of updates in JSON format.
 #[derive(Serialize)]
-pub struct JsonOutput {
+pub struct JsonOutput<'a> {
     /// List of all successful updates.
-    pub updates: Vec<UpdateResult>,
+    pub updates: &'a [UpdateResult],
 }
 
 /// Security status of a hash.
@@ -74,33 +74,72 @@ impl Formatter {
 
     /// Helper to check security status of a hash.
     pub fn check_hash_security(&self, action: &str, hash: &str) -> HashSecurityStatus {
+        self.check_ref_security(action, None, hash)
+    }
+
+    /// Security status of the reference an update writes, checked like `verify`
+    /// does: images also match `name:tag@digest` entries, using the tag the image
+    /// is written with (inline) or tracks (its version comment).
+    pub fn result_security(&self, res: &UpdateResult) -> HashSecurityStatus {
+        let tag = if res.task.is_image() {
+            res.task.image_tag.as_deref().or(res
+                .new_tag
+                .as_deref()
+                .filter(|t| !crate::core::is_hash_ref(t)))
+        } else {
+            None
+        };
+        self.check_ref_security(&res.action.to_string(), tag, &res.new_sha.to_string())
+    }
+
+    /// Checks a pinned reference against the `compromised` and `vetted` lists.
+    ///
+    /// An entry matches the bare hash or `name@hash` (with or without `docker://` and
+    /// the `sha256:` prefix); for `name:tag@digest` images, `name:tag@digest` matches
+    /// too. A bare name in `compromised` flags every hash of that dependency, but a
+    /// bare name in `vetted` vets nothing: vetting applies to reviewed hashes only.
+    pub fn check_ref_security(
+        &self,
+        action: &str,
+        image_tag: Option<&str>,
+        hash: &str,
+    ) -> HashSecurityStatus {
         let clean_action = action.trim_start_matches("docker://");
         let hash_bare = hash.strip_prefix("sha256:").unwrap_or(hash);
-        let full_ref_with_at = format!("{}@{}", action, hash);
-        let full_ref_bare_action = format!("{}@{}", clean_action, hash);
-        let full_ref_with_docker = format!("docker://{}@{}", clean_action, hash);
-        let full_ref_hash_bare = format!("{}@{}", action, hash_bare);
-        let full_ref_bare_all = format!("{}@{}", clean_action, hash_bare);
+        let names: Vec<String> = [
+            Some(clean_action.to_string()),
+            image_tag.map(|t| format!("{}:{}", clean_action, t)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
-        let is_match = |list: &[String]| {
-            list.iter().any(|item| {
-                let item_trimmed = item.trim();
-                let item_bare = item_trimmed.strip_prefix("sha256:").unwrap_or(item_trimmed);
-                item_trimmed == hash
-                    || item_bare == hash_bare
-                    || item_trimmed == action
-                    || item_trimmed == clean_action
-                    || item_trimmed == full_ref_with_at
-                    || item_trimmed == full_ref_bare_action
-                    || item_trimmed == full_ref_with_docker
-                    || item_trimmed == full_ref_hash_bare
-                    || item_trimmed == full_ref_bare_all
-            })
+        let matches_ref = |item: &str| {
+            let item = item.trim().trim_start_matches("docker://");
+            let item_bare = item.strip_prefix("sha256:").unwrap_or(item);
+            if item == hash || item_bare == hash_bare {
+                return true;
+            }
+            match item.rsplit_once('@') {
+                Some((name, h)) => {
+                    let h = h.strip_prefix("sha256:").unwrap_or(h);
+                    h == hash_bare && names.iter().any(|n| n == name)
+                }
+                None => false,
+            }
+        };
+        let names_dependency = |item: &str| {
+            let item = item.trim().trim_start_matches("docker://");
+            item == clean_action
         };
 
-        if is_match(&self.compromised) {
+        if self
+            .compromised
+            .iter()
+            .any(|i| matches_ref(i) || names_dependency(i))
+        {
             HashSecurityStatus::Compromised
-        } else if is_match(&self.vetted) {
+        } else if self.vetted.iter().any(|i| matches_ref(i)) {
             HashSecurityStatus::Vetted
         } else {
             HashSecurityStatus::NotChecked
@@ -122,7 +161,7 @@ impl Formatter {
                 for res in results {
                     let sha_str = res.new_sha.to_string();
                     if line_str.contains(&sha_str) {
-                        let status = self.check_hash_security(&res.action.to_string(), &sha_str);
+                        let status = self.result_security(res);
                         let status_str =
                             format_security_status(status, self.show_security_feedback);
                         let trimmed_len = line_str.trim_end().len();
@@ -177,16 +216,18 @@ impl Formatter {
     }
 
     /// Prints a summary of all updates in the configured format.
-    pub fn print_results(&self, results: &[UpdateResult]) {
+    pub fn print_results(&self, results: &[UpdateResult]) -> Result<(), crate::error::PinnerError> {
         match self.format {
             OutputFormat::Json => {
-                let output = JsonOutput {
-                    updates: results.to_vec(),
-                };
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&output).expect("Failed to serialize JSON output")
-                );
+                let output = JsonOutput { updates: results };
+                // Fails for paths that are not valid UTF-8.
+                let json = serde_json::to_string_pretty(&output).map_err(|e| {
+                    crate::error::PinnerError::Api(format!(
+                        "Failed to serialize JSON output: {}",
+                        e
+                    ))
+                })?;
+                println!("{}", json);
             }
             OutputFormat::Markdown => {
                 println!("\n# Pinner Update Summary\n");
@@ -204,6 +245,7 @@ impl Formatter {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -252,6 +294,81 @@ mod tests {
         assert!(diff.contains("v2"));
         assert!(diff.contains("hash"));
         assert!(diff.contains("[? not checked]"));
+    }
+
+    #[test]
+    fn test_name_only_entries_flag_but_never_vet() {
+        let formatter = Formatter::new(
+            OutputFormat::Text,
+            false,
+            vec!["actions/checkout".to_string()],
+            vec!["evil/action".to_string()],
+            true,
+        );
+        // A vetted name alone does not vet arbitrary hashes...
+        assert_eq!(
+            formatter.check_hash_security("actions/checkout", "any_hash"),
+            HashSecurityStatus::NotChecked
+        );
+        // ...but a compromised name flags every hash of that dependency.
+        assert_eq!(
+            formatter.check_hash_security("evil/action", "any_hash"),
+            HashSecurityStatus::Compromised
+        );
+    }
+
+    #[test]
+    fn test_result_security_uses_the_image_tag_like_verify() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let formatter = Formatter::new(
+            OutputFormat::Text,
+            false,
+            vec![format!("alpine:3.20@{}", digest)],
+            vec![],
+            true,
+        );
+        let res = UpdateResult {
+            task: UpdateTask {
+                key: "image".to_string(),
+                ..Default::default()
+            },
+            action: "alpine".into(),
+            path: "ci.yml".into(),
+            old_tag: Some("3.20".to_string()),
+            new_sha: DependencyRef::from(digest.clone()),
+            new_tag: Some("3.20".to_string()),
+        };
+        assert_eq!(formatter.result_security(&res), HashSecurityStatus::Vetted);
+    }
+
+    #[test]
+    fn test_check_ref_security_matches_tagged_image_entries() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let formatter = Formatter::new(
+            OutputFormat::Text,
+            false,
+            vec![format!("alpine:3.20@{}", digest)],
+            vec![],
+            true,
+        );
+        assert_eq!(
+            formatter.check_ref_security("alpine", Some("3.20"), &digest),
+            HashSecurityStatus::Vetted
+        );
+        assert_eq!(
+            formatter.check_ref_security("docker://alpine", Some("3.20"), &digest),
+            HashSecurityStatus::Vetted
+        );
+        // The entry names a different tag than the one in the file.
+        assert_eq!(
+            formatter.check_ref_security("alpine", Some("3.19"), &digest),
+            HashSecurityStatus::NotChecked
+        );
+        // Another image with the same digest is not vetted by this entry.
+        assert_eq!(
+            formatter.check_ref_security("busybox", None, &digest),
+            HashSecurityStatus::NotChecked
+        );
     }
 
     #[test]
@@ -365,8 +482,12 @@ mod tests {
             new_tag: Some("v2".to_string()),
         };
 
-        formatter_json.print_results(std::slice::from_ref(&res));
-        formatter_md.print_results(std::slice::from_ref(&res));
+        formatter_json
+            .print_results(std::slice::from_ref(&res))
+            .unwrap();
+        formatter_md
+            .print_results(std::slice::from_ref(&res))
+            .unwrap();
     }
 
     #[test]
@@ -379,7 +500,9 @@ mod tests {
             new_sha: DependencyRef::GitSha("hash3".to_string()),
             new_tag: Some("v2".to_string()),
         };
-        let output = JsonOutput { updates: vec![res] };
+        let output = JsonOutput {
+            updates: std::slice::from_ref(&res),
+        };
         let serialized = serde_json::to_string(&output).unwrap();
         assert!(serialized.contains("actions/checkout"));
         assert!(serialized.contains("hash3"));

@@ -1,7 +1,10 @@
 use colored::Colorize;
 
 use crate::cli::UpgradeStrategy;
-use crate::core::{is_git_sha, is_hash_ref, DependencyRef, UpdateResult, UpdateTask};
+use crate::core::{
+    is_full_version, is_git_sha, is_hash_ref, orb_version_matches, DependencyRef, UpdateResult,
+    UpdateTask,
+};
 use crate::error::PinnerError;
 use crate::resolver::osv::OsvClient;
 use crate::resolver::provider::RemoteProvider;
@@ -42,7 +45,8 @@ impl Resolver {
             registry,
             osv,
             upgrade_strategy,
-            concurrency,
+            // `buffer_unordered(0)` never polls its stream and would hang forever.
+            concurrency: concurrency.max(1),
         }
     }
 
@@ -158,11 +162,10 @@ impl Resolver {
         registry: Arc<dyn RegistryProvider>,
     ) -> Result<Option<(DependencyRef, Option<String>)>, PinnerError> {
         if task.key == "orbs" {
-            // Orbs are strictly semantic versioned and immutable, no need to hash-pin.
-            return Ok(None);
+            return resolve_orb_pin(task, remote.as_ref()).await;
         }
 
-        if is_image(task) {
+        if task.is_image() {
             // An image without a tag is pulled as `latest`, so pin exactly that.
             let tag = task.current_tag.as_deref().unwrap_or("latest");
             if is_hash_ref(tag) {
@@ -199,7 +202,7 @@ impl Resolver {
             return Ok(None);
         }
 
-        if is_image(task) {
+        if task.is_image() {
             return resolve_image_tag(task, registry.as_ref()).await;
         }
 
@@ -232,7 +235,7 @@ impl Resolver {
             return Ok(Some((DependencyRef::Version(tag.clone()), Some(tag))));
         }
 
-        if is_image(task) {
+        if task.is_image() {
             return resolve_image_tag(task, self.registry.as_ref()).await;
         }
 
@@ -248,11 +251,6 @@ impl Resolver {
             None => Ok(None),
         }
     }
-}
-
-/// Returns true if the task refers to a container image rather than a repository.
-fn is_image(task: &UpdateTask) -> bool {
-    task.action.is_docker() || task.key == "image" || task.key == "container"
 }
 
 /// Re-resolves the digest for the tag an image tracks.
@@ -313,6 +311,8 @@ async fn select_candidate_tag(
     Ok(tags
         .into_iter()
         .filter_map(|t| parse_relaxed_semver(&t).map(|v| (t, v)))
+        // A stable version is never upgraded to a pre-release (`1.3.0-rc.1`).
+        .filter(|(_, v)| v.pre.is_empty() || !cv.pre.is_empty())
         .filter(|(_, v)| match strategy {
             UpgradeStrategy::Major => v.major == cv.major,
             UpgradeStrategy::Minor => v.major == cv.major && v.minor == cv.minor,
@@ -320,6 +320,60 @@ async fn select_candidate_tag(
         })
         .max_by(|a, b| a.1.cmp(&b.1))
         .map(|(t, _)| t))
+}
+
+/// Pins a floating orb reference to a full published version.
+///
+/// Published orb versions are immutable, so `circleci/node@5` is pinned to the
+/// newest `5.x.y` and `volatile` to the newest release. `dev:*` orbs have no
+/// published version to pin to and are left as they are.
+async fn resolve_orb_pin(
+    task: &UpdateTask,
+    remote: &dyn RemoteProvider,
+) -> Result<Option<(DependencyRef, Option<String>)>, PinnerError> {
+    let tag = task.current_tag.as_deref().unwrap_or("volatile");
+    if is_full_version(tag) || tag.starts_with("dev:") {
+        return Ok(None);
+    }
+    // Orb version lists are never cached, so offline they cannot be resolved. That
+    // must only skip this orb, not abort the run (`Offline` errors are fatal).
+    let not_offline = |e: PinnerError| match e {
+        PinnerError::Offline(msg) => PinnerError::Api(format!(
+            "Skipping orb {}@{} in offline mode: {}",
+            task.action, tag, msg
+        )),
+        other => other,
+    };
+    let version = if tag == "volatile" {
+        remote
+            .get_latest_release(&task.action, &task.key)
+            .await
+            .map_err(not_offline)?
+    } else {
+        let tags = remote
+            .list_tags(&task.action, &task.key)
+            .await
+            .map_err(not_offline)?;
+        let best = tags
+            .into_iter()
+            .filter(|v| orb_version_matches(tag, v))
+            .filter_map(|v| semver::Version::parse(&v).ok().map(|sv| (v, sv)))
+            .max_by(|a, b| a.1.cmp(&b.1));
+        match best {
+            Some((v, _)) => v,
+            None => {
+                return Err(PinnerError::Api(format!(
+                    "No published version of orb {} matches {}",
+                    task.action, tag
+                )))
+            }
+        }
+    };
+    // Keep the floating constraint (`5`, `volatile`) as the version comment.
+    Ok(Some((
+        DependencyRef::Version(version),
+        Some(tag.to_string()),
+    )))
 }
 
 fn normalize_semver(s: &str) -> String {
@@ -732,6 +786,148 @@ mod tests {
         assert_eq!(
             upgrade_res,
             Some((DependencyRef::Version("5.1.0".to_string()), None))
+        );
+    }
+
+    fn orb_task(tag: &str) -> UpdateTask {
+        UpdateTask {
+            path: ".circleci/config.yml".into(),
+            start: 0,
+            end: 0,
+            line: 1,
+            column: 1,
+            action: "circleci/node".into(),
+            current_tag: Some(tag.to_string()),
+            comment: None,
+            preceding_comments: None,
+            image_tag: None,
+            key: "orbs".to_string(),
+            provider: crate::core::CiProvider::CircleCI,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_select_candidate_skips_prereleases_for_stable_versions() {
+        let mut remote = MockRemoteProvider::new();
+        remote.expect_list_tags().returning(|_, _| {
+            Ok(vec![
+                "v1.2.0".to_string(),
+                "v1.3.0-rc.1".to_string(),
+                "v1.2.5".to_string(),
+                "v2.0.0".to_string(),
+            ])
+        });
+        let mut task = orb_task("v1.2.0");
+        task.key = "uses".to_string();
+        task.action = "actions/checkout".into();
+
+        let major = select_candidate_tag(&task, &remote, &UpgradeStrategy::Major)
+            .await
+            .unwrap();
+        assert_eq!(major.as_deref(), Some("v1.2.5"));
+
+        // A pre-release may move to a newer pre-release.
+        task.current_tag = Some("v1.3.0-rc.0".to_string());
+        let minor = select_candidate_tag(&task, &remote, &UpgradeStrategy::Minor)
+            .await
+            .unwrap();
+        assert_eq!(minor.as_deref(), Some("v1.3.0-rc.1"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pin_partial_orb_version() {
+        let mut remote = MockRemoteProvider::new();
+        remote.expect_list_tags().returning(|_, _| {
+            Ok(vec![
+                "6.0.0".to_string(),
+                "5.10.1".to_string(),
+                "5.2.0".to_string(),
+                "52.0.0".to_string(),
+                "5.11.0-rc.1".to_string(),
+            ])
+        });
+        let remote: Arc<dyn RemoteProvider> = Arc::new(remote);
+        let registry: Arc<dyn RegistryProvider> = Arc::new(MockRegistryProvider::new());
+
+        let res = Resolver::resolve_pin(&orb_task("5"), remote.clone(), registry.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            res,
+            Some((DependencyRef::Version("5.10.1".into()), Some("5".into())))
+        );
+
+        // dev orbs have no published version and are left alone.
+        let res = Resolver::resolve_pin(&orb_task("dev:alpha"), remote.clone(), registry.clone())
+            .await
+            .unwrap();
+        assert_eq!(res, None);
+
+        let err = Resolver::resolve_pin(&orb_task("7"), remote, registry)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No published version"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pin_tekton_bundle_uses_registry() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let expected = digest.clone();
+        let mut registry = MockRegistryProvider::new();
+        registry
+            .expect_resolve_digest()
+            .withf(|image, tag| image == "gcr.io/tekton-releases/catalog/git-clone" && tag == "0.9")
+            .returning(move |_, _| Ok(expected.clone()));
+        let mut task = orb_task("0.9");
+        task.key = "bundle".to_string();
+        task.action = "gcr.io/tekton-releases/catalog/git-clone".into();
+
+        // The remote mock has no expectations: a bundle is never looked up as a repo.
+        let res = Resolver::resolve_pin(
+            &task,
+            Arc::new(MockRemoteProvider::new()),
+            Arc::new(registry),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, Some((DependencyRef::from(digest), Some("0.9".into()))));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pin_orb_offline_is_not_fatal() {
+        let mut remote = MockRemoteProvider::new();
+        remote
+            .expect_list_tags()
+            .returning(|_, _| Err(PinnerError::Offline("no network".into())));
+        let err = Resolver::resolve_pin(
+            &orb_task("5"),
+            Arc::new(remote),
+            Arc::new(MockRegistryProvider::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_fatal(), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pin_volatile_orb() {
+        let mut remote = MockRemoteProvider::new();
+        remote
+            .expect_get_latest_release()
+            .returning(|_, _| Ok("6.1.0".to_string()));
+        let res = Resolver::resolve_pin(
+            &orb_task("volatile"),
+            Arc::new(remote),
+            Arc::new(MockRegistryProvider::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res,
+            Some((
+                DependencyRef::Version("6.1.0".into()),
+                Some("volatile".into())
+            ))
         );
     }
 

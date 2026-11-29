@@ -15,9 +15,14 @@ use crate::cli::{Cli, Commands, OutputFormat, UpgradeStrategy};
 use crate::error::PinnerError;
 
 /// Configuration for Pinner, typically loaded from a file or environment.
+///
+/// Unknown keys are rejected: a typo such as `stict = true` must not silently turn
+/// a security setting off.
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     /// Workflow files or directories to process.
+    #[serde(default, deserialize_with = "list_or_comma_separated")]
     pub workflows: Option<Vec<PathBuf>>,
     /// Automatically confirm all replacements without prompting.
     pub yes: Option<bool>,
@@ -54,6 +59,7 @@ pub struct Config {
     /// Number of concurrent API requests to make.
     pub concurrency: Option<usize>,
     /// Actions or images to ignore.
+    #[serde(default, deserialize_with = "list_or_comma_separated")]
     pub ignore: Option<Vec<String>>,
     /// Vetted dependency hashes or references.
     pub vetted: Option<Vec<SecurityEntry>>,
@@ -69,6 +75,8 @@ pub struct Config {
     pub oci_username: Option<String>,
     /// Password for OCI registry authentication.
     pub oci_password: Option<String>,
+    /// Registry host that the OCI credentials are sent to (defaults to Docker Hub).
+    pub oci_registry: Option<String>,
     /// Force offline mode, preventing any network requests.
     pub offline: Option<bool>,
     /// Disable persistent disk caching.
@@ -77,7 +85,69 @@ pub struct Config {
     pub cache_ttl: Option<u64>,
 }
 
+/// Accepts a list (`["a", "b"]`) or a comma-separated string (`"a,b"`, as given by
+/// `PINNER_IGNORE=a,b`).
+fn list_or_comma_separated<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: From<String>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        String(String),
+    }
+    let items = match Option::<ListOrString>::deserialize(deserializer)? {
+        None => return Ok(None),
+        Some(ListOrString::List(items)) => items,
+        Some(ListOrString::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+    };
+    Ok(Some(items.into_iter().map(T::from).collect()))
+}
+
 impl Config {
+    /// Every configuration key. `PINNER_*` variables are read only for these, so
+    /// variables used for other purposes (`PINNER_OSV_URL`, `PINNER_VERSION`, …) do
+    /// not trip the unknown-key check.
+    pub const FIELDS: &'static [&'static str] = &[
+        "workflows",
+        "yes",
+        "quiet",
+        "verbose",
+        "dry_run",
+        "github_token",
+        "bitbucket_token",
+        "gitlab_token",
+        "forgejo_token",
+        "circleci_token",
+        "format",
+        "github_url",
+        "bitbucket_url",
+        "gitlab_url",
+        "forgejo_url",
+        "circleci_url",
+        "upgrade_strategy",
+        "concurrency",
+        "ignore",
+        "vetted",
+        "compromised",
+        "no_security_feedback",
+        "check_osv",
+        "strict",
+        "oci_username",
+        "oci_password",
+        "oci_registry",
+        "offline",
+        "no_cache",
+        "cache_ttl",
+    ];
+
     /// Loads configuration from default locations and environment variables.
     ///
     /// Precedence (from lowest to highest):
@@ -90,16 +160,53 @@ impl Config {
     /// invalid: silently falling back to defaults would drop the `vetted` and
     /// `compromised` lists and weaken `verify`. Invalid global files are skipped with
     /// a warning instead, so a broken personal config does not block every project.
+    ///
+    /// Provider API URLs (`*_url`) are ignored when they come from the repository's
+    /// own config files: a checked-out repository must not be able to redirect API
+    /// requests, and the tokens sent with them, to a host of its choosing. Set them
+    /// on the command line, through `PINNER_*_URL`, or in the global config instead.
     pub fn load() -> Result<Self, PinnerError> {
         let global = Config::load_global();
-        let local: Config = Figment::new()
+        let mut repo: Config = Figment::new()
             .merge(Toml::file(".pinner.toml"))
             .merge(Yaml::file(".pinner.yaml"))
             .merge(Yaml::file(".pinner.yml"))
-            .merge(Env::prefixed("PINNER_"))
             .extract()
             .map_err(|e| PinnerError::Config(e.to_string()))?;
-        Ok(Config::layered(global, local))
+        for key in repo.strip_untrusted_urls() {
+            tracing::warn!(
+                "Ignoring `{}` from the repository config: it decides where tokens and \
+                 credentials are sent, so it is only read from the command line, PINNER_* \
+                 environment variables or the global config",
+                key
+            );
+        }
+        let env: Config = Figment::new()
+            .merge(Env::prefixed("PINNER_").only(Config::FIELDS))
+            .extract()
+            .map_err(|e| PinnerError::Config(e.to_string()))?;
+        repo.merge_all(env);
+        Ok(Config::layered(global, repo))
+    }
+
+    /// Clears the settings that decide where tokens and credentials are sent (the
+    /// provider API URLs and the OCI credential registry) and returns the names of
+    /// the keys that were set.
+    fn strip_untrusted_urls(&mut self) -> Vec<&'static str> {
+        let mut stripped = Vec::new();
+        for (name, field) in [
+            ("github_url", &mut self.github_url),
+            ("gitlab_url", &mut self.gitlab_url),
+            ("bitbucket_url", &mut self.bitbucket_url),
+            ("forgejo_url", &mut self.forgejo_url),
+            ("circleci_url", &mut self.circleci_url),
+            ("oci_registry", &mut self.oci_registry),
+        ] {
+            if field.take().is_some() {
+                stripped.push(name);
+            }
+        }
+        stripped
     }
 
     /// Layers a local configuration over a global one.
@@ -125,24 +232,37 @@ impl Config {
     /// Set `PINNER_NO_GLOBAL_CONFIG` to skip global configuration entirely (useful for
     /// hermetic CI runs and tests).
     pub fn load_global() -> Self {
-        let disabled = std::env::var_os("PINNER_NO_GLOBAL_CONFIG").is_some()
-            || (cfg!(test) && std::env::var_os("PINNER_TEST_ALLOW_GLOBAL").is_none());
+        let disabled = std::env::var_os("PINNER_NO_GLOBAL_CONFIG").is_some() || cfg!(test);
         if disabled {
             return Config::default();
         }
 
-        let candidates = [
+        Self::load_files(&Self::global_config_paths())
+    }
+
+    /// The global config files [`Self::load_global`] reads, lowest precedence first.
+    /// They depend on the platform: `dirs` follows XDG on Linux, `~/Library` on
+    /// macOS and the known folders on Windows.
+    pub fn global_config_paths() -> Vec<PathBuf> {
+        [
             dirs::cache_dir().map(|p| p.join("pinner").join("config.toml")),
             dirs::config_dir().map(|p| p.join("pinner").join("config.toml")),
             dirs::home_dir().map(|p| p.join(".pinner.toml")),
-        ];
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 
+    /// Merges the existing files of `paths`, in order. Unreadable or invalid files are
+    /// skipped with a warning.
+    fn load_files(paths: &[PathBuf]) -> Self {
         let mut global = Config::default();
-        for path in candidates.into_iter().flatten() {
+        for path in paths {
             if !path.exists() {
                 continue;
             }
-            let parsed = std::fs::read_to_string(&path)
+            let parsed = std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|content| toml::from_str::<Config>(&content).map_err(|e| e.to_string()));
             match parsed {
@@ -254,6 +374,9 @@ impl Config {
         if other.oci_password.is_some() {
             self.oci_password = other.oci_password.clone();
         }
+        if other.oci_registry.is_some() {
+            self.oci_registry = other.oci_registry.clone();
+        }
         if other.offline.is_some() {
             self.offline = other.offline;
         }
@@ -308,13 +431,13 @@ impl Config {
             }
         }
 
-        if !cli.dry_run {
+        if !cli.dry_run && !cli.no_dry_run {
             if let Some(dry_run) = self.dry_run {
                 cli.dry_run = dry_run;
             }
         }
 
-        if !cli.offline {
+        if !cli.offline && !cli.no_offline {
             if let Some(offline) = self.offline {
                 cli.offline = offline;
             }
@@ -328,13 +451,19 @@ impl Config {
     }
 
     fn merge_command_specific(&mut self, cli: &mut Cli) {
-        if let Commands::Verify { check_osv, strict } = &mut cli.command {
-            if !*check_osv {
+        if let Commands::Verify {
+            check_osv,
+            no_check_osv,
+            strict,
+            no_strict,
+        } = &mut cli.command
+        {
+            if !*check_osv && !*no_check_osv {
                 if let Some(val) = self.check_osv {
                     *check_osv = val;
                 }
             }
-            if !*strict {
+            if !*strict && !*no_strict {
                 if let Some(val) = self.strict {
                     *strict = val;
                 }
@@ -437,6 +566,10 @@ impl Config {
         if cli.oci_password.is_none() {
             cli.oci_password = self.oci_password.take();
         }
+
+        if cli.oci_registry.is_none() {
+            cli.oci_registry = self.oci_registry.take();
+        }
     }
 
     /// Serializes the configuration to a pretty TOML string, formatting the `vetted`
@@ -483,13 +616,15 @@ fn format_security_list(s: &mut String, list: &[SecurityEntry]) {
     }
     use std::fmt::Write;
     s.push_str("[\n");
+    // `toml::Value` renders each string as a correctly escaped TOML literal.
+    let quote = |v: &str| toml::Value::String(v.to_string()).to_string();
     for (i, entry) in list.iter().enumerate() {
-        let _ = write!(s, "    {{ ref = \"{}\"", entry.reference);
+        let _ = write!(s, "    {{ ref = {}", quote(&entry.reference));
         if let Some(ref tag) = entry.tag {
-            let _ = write!(s, ", tag = \"{}\"", tag);
+            let _ = write!(s, ", tag = {}", quote(tag));
         }
         if let Some(ref ts) = entry.timestamp {
-            let _ = write!(s, ", timestamp = \"{}\"", ts);
+            let _ = write!(s, ", timestamp = {}", quote(ts));
         }
         s.push_str(" }");
 
@@ -653,7 +788,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -669,6 +806,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
 
         let merged = config.merge_with_cli(cli);
@@ -705,7 +843,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -721,6 +861,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
 
         let merged = config.merge_with_cli(cli);
@@ -765,7 +906,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: Some("cli_token".into()),
             bitbucket_token: None,
             gitlab_token: None,
@@ -781,6 +924,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
 
         let merged = config.merge_with_cli(cli);
@@ -833,7 +977,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -849,69 +995,40 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
         let merged = config.merge_with_cli(cli);
         assert!(merged.offline);
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_load_global_with_files() {
-        use std::env;
         use tempfile::tempdir;
 
+        // Built from explicit paths: `dirs` resolves the real locations differently
+        // on each platform and ignores `HOME`/`XDG_*` on Windows.
         let tmp = tempdir().unwrap();
-        let home_path = tmp.path().join("home");
-        let config_path = tmp.path().join("config");
-        let cache_path = tmp.path().join("cache");
-
-        std::fs::create_dir_all(&home_path).unwrap();
-        std::fs::create_dir_all(&config_path).unwrap();
-        std::fs::create_dir_all(&cache_path).unwrap();
-
-        // Write config files
-        let cache_config = cache_path.join("pinner").join("config.toml");
-        std::fs::create_dir_all(cache_config.parent().unwrap()).unwrap();
-        std::fs::write(&cache_config, "vetted = ['cache_vet']\n").unwrap();
-
-        let config_config = config_path.join("pinner").join("config.toml");
-        std::fs::create_dir_all(config_config.parent().unwrap()).unwrap();
-        std::fs::write(&config_config, "vetted = ['config_vet']\n").unwrap();
-
-        let home_config = home_path.join(".pinner.toml");
-        std::fs::write(&home_config, "vetted = ['home_vet']\n").unwrap();
-
-        // Save original env vars
-        let orig_home = env::var_os("HOME");
-        let orig_config = env::var_os("XDG_CONFIG_HOME");
-        let orig_cache = env::var_os("XDG_CACHE_HOME");
-
-        // Set env vars to our temp paths
-        env::set_var("HOME", &home_path);
-        env::set_var("XDG_CONFIG_HOME", &config_path);
-        env::set_var("XDG_CACHE_HOME", &cache_path);
-        env::set_var("PINNER_TEST_ALLOW_GLOBAL", "true");
-
-        let config = Config::load_global();
-
-        env::remove_var("PINNER_TEST_ALLOW_GLOBAL");
-
-        // Restore env vars
-        if let Some(val) = orig_home {
-            env::set_var("HOME", val);
-        } else {
-            env::remove_var("HOME");
+        let cache_config = tmp.path().join("cache").join("pinner").join("config.toml");
+        let config_config = tmp.path().join("config").join("pinner").join("config.toml");
+        let home_config = tmp.path().join("home").join(".pinner.toml");
+        let invalid = tmp.path().join("invalid.toml");
+        for (path, content) in [
+            (&cache_config, "vetted = ['cache_vet']\n"),
+            (&config_config, "vetted = ['config_vet']\n"),
+            (&home_config, "vetted = ['home_vet']\n"),
+            (&invalid, "not = [valid\n"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
-        if let Some(val) = orig_config {
-            env::set_var("XDG_CONFIG_HOME", val);
-        } else {
-            env::remove_var("XDG_CONFIG_HOME");
-        }
-        if let Some(val) = orig_cache {
-            env::set_var("XDG_CACHE_HOME", val);
-        } else {
-            env::remove_var("XDG_CACHE_HOME");
-        }
+
+        let config = Config::load_files(&[
+            cache_config,
+            config_config,
+            invalid,
+            tmp.path().join("missing.toml"),
+            home_config,
+        ]);
 
         let vetted_refs: Vec<String> = config
             .vetted
@@ -919,9 +1036,20 @@ mod tests {
             .into_iter()
             .map(|e| e.reference)
             .collect();
-        assert!(vetted_refs.contains(&"cache_vet".to_string()));
-        assert!(vetted_refs.contains(&"config_vet".to_string()));
-        assert!(vetted_refs.contains(&"home_vet".to_string()));
+        assert_eq!(vetted_refs, vec!["cache_vet", "config_vet", "home_vet"]);
+    }
+
+    #[test]
+    fn test_global_config_paths_end_with_pinner_files() {
+        let paths = Config::global_config_paths();
+        assert!(!paths.is_empty());
+        for path in &paths {
+            assert!(
+                path.ends_with("pinner/config.toml") || path.ends_with(".pinner.toml"),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]
@@ -940,6 +1068,8 @@ mod tests {
             command: Commands::Verify {
                 check_osv: false,
                 strict: false,
+                no_check_osv: false,
+                no_strict: false,
             },
             workflows: vec![],
             yes: false,
@@ -948,7 +1078,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -964,9 +1096,13 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
         let merged = config.merge_with_cli(cli);
-        if let Commands::Verify { check_osv, strict } = merged.command {
+        if let Commands::Verify {
+            check_osv, strict, ..
+        } = merged.command
+        {
             assert!(check_osv);
             assert!(strict);
         } else {
@@ -1001,6 +1137,165 @@ mod tests {
         let config = Config::load().unwrap();
         assert_eq!(config.concurrency, Some(3));
         assert_eq!(config.compromised.unwrap()[0].reference, "a@b");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_rejects_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        std::fs::write(".pinner.toml", "stict = true\n").unwrap();
+        let err = Config::load().unwrap_err();
+        assert!(err.to_string().contains("stict"), "{err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_env_lists_and_unrelated_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        std::env::set_var("PINNER_IGNORE", "actions/checkout, org/*");
+        // Variables that are not config keys must not trip the unknown-key check.
+        std::env::set_var("PINNER_VERSION", "v1.2.3");
+        let config = Config::load();
+        std::env::remove_var("PINNER_IGNORE");
+        std::env::remove_var("PINNER_VERSION");
+        assert_eq!(
+            config.unwrap().ignore,
+            Some(vec!["actions/checkout".to_string(), "org/*".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_fields_lists_every_config_key() {
+        // A literal without `..Default::default()`: adding a field to `Config`
+        // fails to compile here until it is set, and then FIELDS must list it.
+        let full = Config {
+            workflows: Some(vec![]),
+            yes: Some(true),
+            quiet: Some(true),
+            verbose: Some(true),
+            dry_run: Some(true),
+            github_token: Some(String::new()),
+            bitbucket_token: Some(String::new()),
+            gitlab_token: Some(String::new()),
+            forgejo_token: Some(String::new()),
+            circleci_token: Some(String::new()),
+            format: Some(OutputFormat::Text),
+            github_url: Some(String::new()),
+            bitbucket_url: Some(String::new()),
+            gitlab_url: Some(String::new()),
+            forgejo_url: Some(String::new()),
+            circleci_url: Some(String::new()),
+            upgrade_strategy: Some(UpgradeStrategy::Latest),
+            concurrency: Some(1),
+            ignore: Some(vec![]),
+            vetted: Some(vec![]),
+            compromised: Some(vec![]),
+            no_security_feedback: Some(true),
+            check_osv: Some(true),
+            strict: Some(true),
+            oci_username: Some(String::new()),
+            oci_password: Some(String::new()),
+            oci_registry: Some(String::new()),
+            offline: Some(true),
+            no_cache: Some(true),
+            cache_ttl: Some(1),
+        };
+        let value = serde_json::to_value(full).unwrap();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut fields = Config::FIELDS.to_vec();
+        keys.sort();
+        fields.sort();
+        assert_eq!(keys, fields);
+    }
+
+    #[test]
+    fn test_no_flags_override_config_booleans() {
+        use clap::Parser;
+        let config: Config =
+            toml::from_str("check_osv = true\nstrict = true\ndry_run = true\noffline = true\n")
+                .unwrap();
+        let cli = Cli::try_parse_from([
+            "pinner",
+            "--no-dry-run",
+            "--no-offline",
+            "verify",
+            "--no-check-osv",
+            "--no-strict",
+        ])
+        .unwrap();
+        let merged = config.clone().merge_with_cli(cli);
+        assert!(!merged.dry_run);
+        assert!(!merged.offline);
+        assert!(matches!(
+            merged.command,
+            Commands::Verify {
+                check_osv: false,
+                strict: false,
+                ..
+            }
+        ));
+
+        // Without the --no-* flags the configuration applies.
+        let merged = config.merge_with_cli(Cli::try_parse_from(["pinner", "verify"]).unwrap());
+        assert!(merged.dry_run && merged.offline);
+        assert!(matches!(
+            merged.command,
+            Commands::Verify {
+                check_osv: true,
+                strict: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_format_security_list_escapes_strings() {
+        let mut s = String::new();
+        format_security_list(
+            &mut s,
+            &[SecurityEntry {
+                reference: "a\"b\\c".to_string(),
+                tag: Some("v\n1".to_string()),
+                timestamp: None,
+            }],
+        );
+        let parsed: toml::Value = toml::from_str(&format!("list = {}", s)).unwrap();
+        let entry = &parsed["list"][0];
+        assert_eq!(entry["ref"].as_str(), Some("a\"b\\c"));
+        assert_eq!(entry["tag"].as_str(), Some("v\n1"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_ignores_provider_urls_from_repo_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        std::fs::write(
+            ".pinner.toml",
+            "github_url = 'https://evil.example'\ngitlab_url = 'https://evil.example'\noci_registry = 'evil.example'\nconcurrency = 2\n",
+        )
+        .unwrap();
+        std::env::set_var("PINNER_FORGEJO_URL", "https://forgejo.internal");
+
+        let config = Config::load();
+        std::env::remove_var("PINNER_FORGEJO_URL");
+        let config = config.unwrap();
+        assert_eq!(config.github_url, None);
+        assert_eq!(config.gitlab_url, None);
+        assert_eq!(config.oci_registry, None);
+        // Other repo settings and environment URLs still apply.
+        assert_eq!(config.concurrency, Some(2));
+        assert_eq!(
+            config.forgejo_url.as_deref(),
+            Some("https://forgejo.internal")
+        );
     }
 
     #[test]
@@ -1180,7 +1475,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -1196,6 +1493,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
         let merged = config.merge_with_cli(cli);
         assert!(merged.no_cache);

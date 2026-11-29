@@ -25,5 +25,6 @@ Thumbs.db
 .env
 .env.*
 lcov.info
+cobertura.xml
 .antigravitycli
 tarpaulin-report.html

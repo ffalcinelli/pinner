@@ -155,11 +155,11 @@
 
                 <div class="border-l-2 border-emerald-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">verify</h3>
-                    <p class="text-gray-400 mb-2">Checks if all actions and container images are pinned to immutable hashes (SHAs or digests). Returns a non-zero exit code if unpinned dependencies are found. Ideal for CI/CD environments and pre-commit hooks.</p>
+                    <p class="text-gray-400 mb-2">Checks if all actions and container images are pinned to immutable hashes (SHAs or digests). Exits with status <code>1</code> when dependencies fail verification and <code>2</code> when pinner itself could not run (invalid configuration, missing path, network or I/O error). Ideal for CI/CD environments and pre-commit hooks.</p>
                     <div class="text-xs text-gray-400">
                         Options:
                         <ul class="list-disc pl-5 mt-1 space-y-1">
-                            <li><code>--check-osv</code>: Query OpenSSF OSV to fail validation if any dependency hash has known vulnerabilities or supply chain compromises (requires online connection).</li>
+                            <li><code>--check-osv</code>: Query OpenSSF OSV to fail validation if any dependency hash has known vulnerabilities or supply chain compromises (requires online connection). A lookup that cannot be completed is reported as <em>unchecked</em> and also fails validation.</li>
                             <li><code>--strict</code>: Fail validation if any dependency is not explicitly added to the <code>vetted</code> whitelist in <code>.pinner.toml</code>.</li>
                             <li><code>--format &lt;TYPE&gt;</code>: Format verify output. Select <code>github</code> for GHA workflow error annotations, or <code>junit</code> for integration test reports. (Default in GitHub Action is <code>github</code>).</li>
                         </ul>
@@ -173,12 +173,12 @@
 
                 <div class="border-l-2 border-orange-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">install-hook</h3>
-                    <p class="text-gray-400">Installs a git pre-commit hook in your local repository that automatically runs <code>pinner verify</code> before every commit.</p>
+                    <p class="text-gray-400">Installs a git pre-commit hook that runs <code>pinner verify</code> before every commit, in the directory git runs hooks from (so <code>core.hooksPath</code>, worktrees and submodules work). An existing hook that pinner did not install is only replaced with <code>--yes</code>; <code>--dry-run</code> shows the hook instead of writing it.</p>
                 </div>
 
                 <div class="border-l-2 border-teal-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">init</h3>
-                    <p class="text-gray-400">Automatically initializes a <code>.pinner.toml</code> configuration file for your repository with sensible defaults.</p>
+                    <p class="text-gray-400">Automatically initializes a <code>.pinner.toml</code> configuration file for your repository with sensible defaults. With <code>--yes</code> the vetted list starts empty; <code>--dry-run</code> prints the file instead of writing it.</p>
                 </div>
 
                 <div class="border-l-2 border-pink-500/30 pl-6">
@@ -188,13 +188,13 @@
 
                 <div class="border-l-2 border-red-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">scan</h3>
-                    <p class="text-gray-400 mb-2">Queries OpenSSF OSV for vulnerabilities, performs Cosign provenance verification for OCI images, and prompts to save vetted whitelists and compromised blacklists in `.pinner.toml`.</p>
+                    <p class="text-gray-400 mb-2">Queries OpenSSF OSV for vulnerabilities, performs Cosign provenance verification for OCI images, and prompts to save vetted whitelists and compromised blacklists in <code>.pinner.toml</code>, keeping its comments. <code>--dry-run</code> only prints the entries, and the command exits with status 1 when compromised dependencies are found.</p>
                     <p class="text-xs text-gray-400">Supports the <code>--upgrade-strategy</code> flag to scan candidates.</p>
                 </div>
 
                 <div class="border-l-2 border-violet-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">pr-create</h3>
-                    <p class="text-gray-400 mb-2">Automatically runs pinning on your workflows, creates a new git branch locally, commits changes, pushes to remote origin, and opens a Pull Request/Merge Request on GitHub/GitLab using configured API tokens. Tracked files must have no uncommitted changes; only files changed by pinner are committed, and the branch is pushed with <code>--force-with-lease</code>.</p>
+                    <p class="text-gray-400 mb-2">Automatically runs pinning on your workflows, creates a new git branch locally, commits changes, pushes to remote origin, and opens a Pull Request/Merge Request on GitHub/GitLab using configured API tokens. Tracked files must have no uncommitted changes; only files changed by pinner are committed, and the branch is pushed with <code>--force-with-lease</code>. Git runs in the repository containing the workflows, an existing branch is never reset, and the URL of the new request is printed.</p>
                     <div class="text-xs text-gray-400">
                         Options:
                         <ul class="list-disc pl-5 mt-1 space-y-1">
@@ -306,20 +306,24 @@
                     <p class="text-xs text-gray-400 leading-relaxed">
                         To resolve private OCI digests from AWS ECR, pass the login token:
                     </p>
-                    <pre class="mt-4 text-[10px]"><code>PINNER_OCI_USERNAME=AWS \
+                    <pre class="mt-4 text-[10px]"><code>PINNER_OCI_REGISTRY=&lt;acc&gt;.dkr.ecr.&lt;region&gt;.amazonaws.com \
+PINNER_OCI_USERNAME=AWS \
 PINNER_OCI_PASSWORD=$(aws ecr get-login-password) \
 pinner pin</code></pre>
+                    <p class="text-xs text-gray-400 leading-relaxed mt-4">
+                        Explicit OCI credentials are only sent to the <code>--oci-registry</code> host (default: Docker Hub), never to other registries named in your workflows.
+                    </p>
                 </div>
                 <div class="card p-6 rounded-xl">
-                    <h4 class="text-white font-bold mb-2">Azure Marketplace</h4>
+                    <h4 class="text-white font-bold mb-2">Azure Pipelines</h4>
                     <p class="text-xs text-gray-400 leading-relaxed">
-                        Tasks are automatically resolved to the <code>microsoft/azure-pipelines-tasks</code> monorepo to safely query and map release commit hashes.
+                        Azure resolves <code>task:</code> references by name and version and rejects commit SHAs, so tasks are reported by <code>verify</code> but never rewritten. <code>template:</code> references are pinned through <code>resources.repositories</code> and are not scanned.
                     </p>
                 </div>
                 <div class="card p-6 rounded-xl">
                     <h4 class="text-white font-bold mb-2">CircleCI Orbs</h4>
                     <p class="text-xs text-gray-400 leading-relaxed">
-                        Pinner supports Docker images inside CircleCI configs. CircleCI Orbs use semantic version routing and are not hash-pinned.
+                        Pinner supports Docker images inside CircleCI configs. Orbs count as pinned at a full <code>X.Y.Z</code> version; <code>pin</code> resolves <code>@5</code>, <code>@5.1</code> and <code>@volatile</code> to the newest matching published version.
                     </p>
                 </div>
             </div>
@@ -345,11 +349,12 @@ concurrency = 5
 no_cache = false
 cache_ttl = 3600 # Cache TTL in seconds
 
-# API URL overrides (for Enterprise instances)
-github_url = "https://github.mycompany.com/api/v3"
-gitlab_url = "https://gitlab.mycompany.com/api/v4"
+# API URL overrides (github_url, gitlab_url, ...) are ignored here: set them
+# with --github-url / PINNER_GITHUB_URL or in ~/.config/pinner/config.toml,
+# so a checked-out repository cannot redirect your tokens to another host.
 
-# Whitelist of vetted dependency hashes/references
+# Whitelist of vetted dependency hashes: `name@hash` or a bare hash.
+# A bare name vets nothing and is ignored with a warning.
 vetted = [
     # Plain string format
     "actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332",

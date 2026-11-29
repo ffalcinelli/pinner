@@ -1,7 +1,8 @@
 use crate::core::UpdateTask;
 use crate::core::{is_hash_ref, CiProvider, DependencyName};
 use crate::error::PinnerError;
-use globset::Glob;
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator};
@@ -94,11 +95,20 @@ impl CiProvider {
             CiProvider::Bitbucket => matches!(key, "pipe" | "image"),
             // CircleCI support includes Docker Images (e.g. cimg/*) and Orbs.
             CiProvider::CircleCI => matches!(key, "image" | "orbs"),
-            CiProvider::AzureDevOps => matches!(key, "task" | "template" | "image"),
+            // Azure `template:` references are local files or `file@repository-alias`
+            // and are pinned through `resources.repositories`, not in place.
+            CiProvider::AzureDevOps => matches!(key, "task" | "image"),
             CiProvider::AwsCodeBuild => matches!(key, "image"),
             CiProvider::Tekton => matches!(key, "bundle" | "image"),
             CiProvider::Kubernetes => matches!(key, "image"),
-            CiProvider::Unknown => true,
+            // Without a known provider, only keys that are unambiguous dependency
+            // references are considered; `ref`, `task` or `template` are too generic.
+            CiProvider::Unknown => {
+                matches!(
+                    key,
+                    "uses" | "image" | "container" | "pipe" | "orbs" | "bundle"
+                )
+            }
         }
     }
 }
@@ -124,13 +134,27 @@ static USES_QUERY: LazyLock<Result<Query, String>> = LazyLock::new(|| {
         &tree_sitter_yaml::LANGUAGE.into(),
         r#"
         ; Capture standard key-value pairs where the key matches our known dependency triggers.
+        ; Keys may be plain or quoted, and pairs may be in block or flow (`{ uses: x }`) style.
         (block_mapping_pair
           key: [
-            (flow_node (plain_scalar (string_scalar) @key))
+            (flow_node [
+              (plain_scalar (string_scalar) @key)
+              (double_quote_scalar) @key
+              (single_quote_scalar) @key
+            ])
             (plain_scalar (string_scalar) @key)
           ]
           value: (_) @value
-          (#match? @key "^(uses|pipe|image|include|ref|task|template|bundle|container)$"))
+          (#match? @key "^[\"']?(uses|pipe|image|include|ref|task|template|bundle|container)[\"']?$"))
+
+        (flow_pair
+          key: (flow_node [
+            (plain_scalar (string_scalar) @key)
+            (double_quote_scalar) @key
+            (single_quote_scalar) @key
+          ])
+          value: (_) @value
+          (#match? @key "^[\"']?(uses|pipe|image|include|ref|task|template|bundle|container)[\"']?$"))
 
         ; Capture CircleCI Orbs which have a nested structure: orbs -> name -> value.
         (block_mapping_pair
@@ -169,26 +193,127 @@ fn unquote(s: &str) -> String {
     s.to_string()
 }
 
+fn is_pair(node: &Node) -> bool {
+    matches!(node.kind(), "block_mapping_pair" | "flow_pair")
+}
+
+fn is_scalar(node: &Node) -> bool {
+    matches!(
+        node.kind(),
+        "plain_scalar" | "double_quote_scalar" | "single_quote_scalar" | "string_scalar"
+    )
+}
+
+/// Returns the unquoted key of a mapping pair.
+fn pair_key(pair: Node, content: &[u8]) -> Option<String> {
+    let key = pair.child_by_field_name("key")?;
+    Some(unquote(key.utf8_text(content).unwrap_or("")))
+}
+
+/// Returns the scalar node holding a dependency value, looking through the
+/// `flow_node` wrapper and any anchor (`&name`) or tag (`!tag`).
+///
+/// Mappings, sequences, aliases and block scalars (`|`, `>`) are not dependency
+/// strings and yield `None`, so their text is never mistaken for a reference.
+fn scalar_value(node: Node) -> Option<Node> {
+    if is_scalar(&node) {
+        return Some(node);
+    }
+    if node.kind() != "flow_node" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let child = node
+        .named_children(&mut cursor)
+        .find(|c| !matches!(c.kind(), "anchor" | "tag"))?;
+    is_scalar(&child).then_some(child)
+}
+
+/// Returns the value node of the `key` entry of a (block or flow) mapping value.
+fn mapping_entry<'a>(value: Node<'a>, content: &[u8], key: &str) -> Option<Node<'a>> {
+    let mut cursor = value.walk();
+    let mapping = value
+        .named_children(&mut cursor)
+        .find(|c| matches!(c.kind(), "block_mapping" | "flow_mapping"))?;
+    let mut cursor = mapping.walk();
+    let pair = mapping
+        .named_children(&mut cursor)
+        .find(|c| is_pair(c) && pair_key(*c, content).as_deref() == Some(key))?;
+    pair.child_by_field_name("value")
+}
+
+/// Returns the key of the nearest mapping pair enclosing `pair`.
+fn parent_key(pair: Node, content: &[u8]) -> Option<String> {
+    let mut node = pair.parent()?;
+    loop {
+        if is_pair(&node) {
+            return pair_key(node, content);
+        }
+        node = node.parent()?;
+    }
+}
+
 /// Resolves the GitLab project name for an `include` entry.
 ///
-/// In GitLab CI, an `include` can specify a `project` and a `ref`.
-/// This function walks the AST to find the sibling `project` key for a given `ref` value.
+/// In GitLab CI, an `include` can specify a `project` and a `ref`. This function
+/// finds the sibling `project` key of a `ref` value, but only inside an `include:`
+/// entry: a `ref` elsewhere (e.g. `needs: [{project, job, ref}]`, where GitLab
+/// looks artifacts up by ref name) is not a dependency.
 fn resolve_gitlab_project(v_node: Node, content: &[u8]) -> Option<String> {
     let parent_pair = v_node.parent()?;
+    if parent_key(parent_pair, content).as_deref() != Some("include") {
+        return None;
+    }
     let mapping = parent_pair.parent()?;
     let mut cursor = mapping.walk();
-    for child in mapping.children(&mut cursor) {
-        if child.kind() == "block_mapping_pair" {
-            if let Some(k_node) = child.child_by_field_name("key") {
-                if k_node.utf8_text(content).unwrap_or("") == "project" {
-                    if let Some(v_node) = child.child_by_field_name("value") {
-                        return Some(unquote(v_node.utf8_text(content).unwrap_or("")));
-                    }
+    let project_pair = mapping
+        .named_children(&mut cursor)
+        .find(|c| is_pair(c) && pair_key(*c, content).as_deref() == Some("project"))?;
+    let value = scalar_value(project_pair.child_by_field_name("value")?)?;
+    Some(unquote(value.utf8_text(content).unwrap_or("")))
+}
+
+/// Dependencies to skip, compiled once per scan.
+///
+/// Patterns containing glob characters (`org/*`) are matched as globs against the
+/// dependency name; other patterns match any name containing them.
+#[derive(Default)]
+pub struct IgnoreList {
+    globs: GlobSet,
+    substrings: Vec<String>,
+}
+
+impl IgnoreList {
+    /// Compiles the patterns. Invalid globs are reported and skipped.
+    pub fn new(patterns: &[String]) -> Self {
+        let mut builder = GlobSetBuilder::new();
+        let mut substrings = Vec::new();
+        for pattern in patterns {
+            let has_wildcards = pattern
+                .chars()
+                .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'));
+            if !has_wildcards {
+                substrings.push(pattern.clone());
+                continue;
+            }
+            match Glob::new(pattern) {
+                Ok(glob) => {
+                    builder.add(glob);
                 }
+                Err(e) => tracing::warn!("Ignoring invalid ignore pattern `{}`: {}", pattern, e),
             }
         }
+        let globs = builder.build().unwrap_or_else(|e| {
+            tracing::warn!("Ignoring invalid ignore patterns: {}", e);
+            GlobSet::empty()
+        });
+        Self { globs, substrings }
     }
-    None
+
+    /// Returns true if the dependency `name` should be skipped.
+    pub fn matches(&self, name: &str) -> bool {
+        self.globs.is_match(name) || self.substrings.iter().any(|p| name.contains(p.as_str()))
+    }
 }
 
 /// Identifies all dependency update tasks within a YAML AST node.
@@ -201,6 +326,16 @@ pub fn find_tasks(
     node: Node,
     content: &[u8],
     ignore_list: &[String],
+) -> Result<Vec<UpdateTask>, PinnerError> {
+    find_tasks_with(path, node, content, &IgnoreList::new(ignore_list))
+}
+
+/// Like [`find_tasks`], with an ignore list compiled once for many files.
+pub fn find_tasks_with(
+    path: &Path,
+    node: Node,
+    content: &[u8],
+    ignore_list: &IgnoreList,
 ) -> Result<Vec<UpdateTask>, PinnerError> {
     let mut results = Vec::new();
     let query = USES_QUERY
@@ -225,19 +360,36 @@ pub fn find_tasks(
         ignore_list,
     };
 
-    let content_str = std::str::from_utf8(content).unwrap_or("");
-    let lines: Vec<&str> = content_str.lines().collect();
+    let comment_rows = standalone_comment_rows(node, content);
 
     // We keep track of the last value found to associate it with a potential comment
     // on the same line. Because tree-sitter queries can return captures in sequence,
     // we "buffer" the value until we see if a comment follows it on the same line.
     let mut last_value: Option<(usize, usize, String, Point, String)> = None;
 
+    // Turns a buffered value (and its same-line comment, if any) into a task.
+    let flush = |buffered: (usize, usize, String, Point, String),
+                 comment: Option<String>,
+                 results: &mut Vec<UpdateTask>| {
+        let (start, end, value, pos, key) = buffered;
+        let line = pos.row + 1;
+        let position = Position {
+            start,
+            end,
+            line,
+            column: pos.column + 1,
+        };
+        if let Some(mut task) = create_task(ctx, position, value, comment, key) {
+            task.preceding_comments = collect_preceding_comments(&comment_rows, line);
+            results.push(task);
+        }
+    };
+
     while let Some(m) = matches.next() {
         let mut current_key = String::new();
         for cap in m.captures() {
             if cap.index == key_idx {
-                current_key = cap.node.utf8_text(content).unwrap_or("").to_string();
+                current_key = unquote(cap.node.utf8_text(content).unwrap_or(""));
             } else if cap.index == value_idx {
                 if !provider.supports_key(&current_key) {
                     continue;
@@ -245,38 +397,44 @@ pub fn find_tasks(
 
                 // If we had a buffered value from a previous match that didn't have a same-line comment,
                 // push it now.
-                if let Some((start, end, value, pos, key)) = last_value.take() {
-                    let task_line = pos.row + 1;
-                    let preceding_comments = collect_preceding_comments(&lines, task_line);
-                    if let Some(mut task) = create_task(
-                        ctx,
-                        Position {
-                            start,
-                            end,
-                            line: task_line,
-                            column: pos.column + 1,
-                        },
-                        value,
-                        None,
-                        key,
-                    ) {
-                        task.preceding_comments = preceding_comments;
-                        results.push(task);
-                    }
+                if let Some(buffered) = last_value.take() {
+                    flush(buffered, None, &mut results);
                 }
 
-                let v_node = cap.node;
-                if current_key == "container"
-                    && (v_node.kind() == "block_node" || v_node.kind() == "block_mapping")
+                // GitHub step inputs (`with: { image: … }`) are parameters of the
+                // action, not dependencies of the workflow.
+                if matches!(
+                    provider,
+                    CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea
+                ) && cap
+                    .node
+                    .parent()
+                    .and_then(|pair| parent_key(pair, content))
+                    .as_deref()
+                    == Some("with")
                 {
                     continue;
                 }
+
+                // Only scalars are dependency references. GitLab and Bitbucket also
+                // accept `image: { name: ruby:3, entrypoint: [...] }`.
+                let v_node = match scalar_value(cap.node) {
+                    Some(n) => n,
+                    None if current_key == "image" => {
+                        match mapping_entry(cap.node, content, "name").and_then(scalar_value) {
+                            Some(n) => n,
+                            None => continue,
+                        }
+                    }
+                    None => continue,
+                };
                 let mut val = unquote(v_node.utf8_text(content).unwrap_or(""));
 
                 // GitLab special case: combine 'project' and 'ref' into a single virtual dependency.
                 if current_key == "ref" {
-                    if let Some(project) = resolve_gitlab_project(v_node, content) {
-                        val = format!("{}@{}", project, val);
+                    match resolve_gitlab_project(cap.node, content) {
+                        Some(project) => val = format!("{}@{}", project, val),
+                        None => continue,
                     }
                 }
 
@@ -288,95 +446,65 @@ pub fn find_tasks(
                     current_key.clone(),
                 ));
             } else if Some(cap.index) == comment_idx {
-                if let Some((start, end, value, pos, key)) = last_value.take() {
-                    let comment_node = cap.node;
-                    let task_line = pos.row + 1;
-                    let preceding_comments = collect_preceding_comments(&lines, task_line);
-                    // Check if the comment is on the same line as the buffered value.
-                    if comment_node.start_position().row == pos.row {
-                        let comment_text =
-                            comment_node.utf8_text(content).unwrap_or("").to_string();
-                        if let Some(mut task) = create_task(
-                            ctx,
-                            Position {
-                                start,
-                                end,
-                                line: task_line,
-                                column: pos.column + 1,
-                            },
-                            value,
-                            Some(comment_text),
-                            key,
-                        ) {
-                            task.preceding_comments = preceding_comments;
-                            results.push(task);
-                        }
-                    } else {
-                        // The comment is on a different line, so the buffered value has no comment.
-                        if let Some(mut task) = create_task(
-                            ctx,
-                            Position {
-                                start,
-                                end,
-                                line: task_line,
-                                column: pos.column + 1,
-                            },
-                            value,
-                            None,
-                            key,
-                        ) {
-                            task.preceding_comments = preceding_comments;
-                            results.push(task);
-                        }
-                    }
+                if let Some(buffered) = last_value.take() {
+                    // Only a comment on the same line as the value belongs to it.
+                    let comment = (cap.node.start_position().row == buffered.3.row)
+                        .then(|| cap.node.utf8_text(content).unwrap_or("").to_string());
+                    flush(buffered, comment, &mut results);
                 }
             }
         }
     }
 
-    if let Some((start, end, value, pos, key)) = last_value {
-        let task_line = pos.row + 1;
-        let preceding_comments = collect_preceding_comments(&lines, task_line);
-        if let Some(mut task) = create_task(
-            ctx,
-            Position {
-                start,
-                end,
-                line: task_line,
-                column: pos.column + 1,
-            },
-            value,
-            None,
-            key,
-        ) {
-            task.preceding_comments = preceding_comments;
-            results.push(task);
-        }
+    if let Some(buffered) = last_value {
+        flush(buffered, None, &mut results);
     }
     Ok(results)
 }
 
-fn collect_preceding_comments(lines: &[&str], line: usize) -> Option<String> {
-    if line < 2 {
-        return None;
-    }
-
-    let mut collected = Vec::new();
-    let mut curr_idx = line - 2;
-
-    loop {
-        let trimmed = lines[curr_idx].trim();
-        if trimmed.starts_with('#') {
-            collected.push(trimmed.to_string());
-            if curr_idx == 0 {
-                break;
+/// Maps each row holding a YAML comment on its own line to the comment text.
+///
+/// Only real comment nodes count: a `# v1` line inside a block scalar (such as a
+/// shell comment in `run: |`) is script content, not a YAML comment.
+fn standalone_comment_rows(root: Node, content: &[u8]) -> HashMap<usize, String> {
+    let mut rows = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "comment" {
+            let start = node.start_byte();
+            let line_start = content[..start]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            if content[line_start..start]
+                .iter()
+                .all(|b| b.is_ascii_whitespace())
+            {
+                let text = node.utf8_text(content).unwrap_or("").trim().to_string();
+                rows.insert(node.start_position().row, text);
             }
-            curr_idx -= 1;
-        } else {
-            break;
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    rows
+}
+
+/// Collects the comment lines directly above the 1-based `line`, top to bottom.
+fn collect_preceding_comments(
+    comment_rows: &HashMap<usize, String>,
+    line: usize,
+) -> Option<String> {
+    let mut collected = Vec::new();
+    let mut row = line.checked_sub(2)?;
+    while let Some(text) = comment_rows.get(&row) {
+        collected.push(text.clone());
+        match row.checked_sub(1) {
+            Some(r) => row = r,
+            None => break,
         }
     }
-
     if collected.is_empty() {
         None
     } else {
@@ -389,7 +517,7 @@ fn collect_preceding_comments(lines: &[&str], line: usize) -> Option<String> {
 struct FileContext<'a> {
     path: &'a Path,
     provider: CiProvider,
-    ignore_list: &'a [String],
+    ignore_list: &'a IgnoreList,
 }
 
 struct Position {
@@ -406,7 +534,8 @@ fn create_task(
     comment: Option<String>,
     key: String,
 ) -> Option<UpdateTask> {
-    if key == "include" || key == "project" {
+    // `include:` is only matched to reach its `ref` (see `resolve_gitlab_project`).
+    if key == "include" || key == "template" {
         return None;
     }
     if key == "container"
@@ -448,8 +577,7 @@ fn create_task(
 
     // `name:tag@digest` image references: split the inline tag off the name so the
     // image resolves correctly, and keep it so updates can preserve the layout.
-    let is_image_ref =
-        matches!(key.as_str(), "image" | "container") || action_part.starts_with("docker://");
+    let is_image_ref = crate::core::is_image_key(&key) || action_part.starts_with("docker://");
     let (action_part, image_tag) = match tag {
         Some(t) if is_image_ref && is_hash_ref(t) => split_image_tag(action_part),
         _ => (action_part, None),
@@ -457,25 +585,7 @@ fn create_task(
 
     let action = DependencyName::from(action_part);
 
-    let mut ignored = false;
-    for pattern in ctx.ignore_list {
-        let has_wildcards = pattern
-            .chars()
-            .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'));
-        if has_wildcards {
-            if let Ok(glob) = Glob::new(pattern) {
-                if glob.compile_matcher().is_match(&action.0) {
-                    ignored = true;
-                    break;
-                }
-            }
-        } else if action.0.contains(pattern) {
-            ignored = true;
-            break;
-        }
-    }
-
-    if ignored {
+    if ctx.ignore_list.matches(&action.0) {
         return None;
     }
 
@@ -773,15 +883,104 @@ steps:
         let path = Path::new("azure-pipelines.yml");
         let results = find_tasks(path, tree.root_node(), &content, &[]).unwrap();
 
-        assert_eq!(results.len(), 2);
+        // `template: file@repo-alias` is pinned via `resources.repositories`, not in place.
+        assert_eq!(results.len(), 1);
 
         let task = results.iter().find(|r| r.key == "task").unwrap();
         assert_eq!(task.action.0, "NodeTool");
         assert_eq!(task.current_tag.as_deref(), Some("0"));
+    }
 
-        let template = results.iter().find(|r| r.key == "template").unwrap();
-        assert_eq!(template.action.0, "templates/build.yml");
-        assert_eq!(template.current_tag.as_deref(), Some("templates-repo"));
+    fn scan(path: &str, yaml: &str) -> Vec<UpdateTask> {
+        let (tree, content) = parse_yaml(yaml);
+        find_tasks(Path::new(path), tree.root_node(), &content, &[]).unwrap()
+    }
+
+    fn names(tasks: &[UpdateTask]) -> Vec<(String, Option<String>)> {
+        tasks
+            .iter()
+            .map(|t| (t.action.0.clone(), t.current_tag.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn test_find_tasks_flow_style_and_quoted_keys() {
+        let yaml = "steps:\n  - { uses: a/b@v1 }\n  - \"uses\": c/d@v2\n  - 'uses': e/f@v3\nservices: {db: {image: postgres:14}}\n";
+        let tasks = scan(".github/workflows/ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![
+                ("a/b".to_string(), Some("v1".to_string())),
+                ("c/d".to_string(), Some("v2".to_string())),
+                ("e/f".to_string(), Some("v3".to_string())),
+                ("postgres".to_string(), Some("14".to_string())),
+            ]
+        );
+        // Offsets cover only the value, so patching keeps the surrounding braces.
+        assert_eq!(&yaml[tasks[0].start..tasks[0].end], "a/b@v1");
+    }
+
+    #[test]
+    fn test_find_tasks_anchor_points_at_scalar() {
+        let yaml = "steps:\n  - uses: &co actions/checkout@v4\n";
+        let tasks = scan(".github/workflows/ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("actions/checkout".into(), Some("v4".into()))]
+        );
+        assert_eq!(&yaml[tasks[0].start..tasks[0].end], "actions/checkout@v4");
+    }
+
+    #[test]
+    fn test_find_tasks_skips_non_scalar_values() {
+        let yaml =
+            "steps:\n  - uses: >-\n      a/b@v1\njob:\n  image: !reference [.defaults, image]\n";
+        assert!(scan(".gitlab-ci.yml", yaml).is_empty());
+        assert!(scan(".github/workflows/ci.yml", yaml).is_empty());
+    }
+
+    #[test]
+    fn test_find_tasks_gitlab_image_mapping() {
+        let yaml = "job:\n  image:\n    name: ruby:3.3\n    entrypoint: [\"\"]\n";
+        let tasks = scan(".gitlab-ci.yml", yaml);
+        assert_eq!(names(&tasks), vec![("ruby".into(), Some("3.3".into()))]);
+        assert_eq!(&yaml[tasks[0].start..tasks[0].end], "ruby:3.3");
+    }
+
+    #[test]
+    fn test_find_tasks_gitlab_ref_only_under_include() {
+        let yaml = r#"
+include:
+  - project: group/templates
+    ref: v1.0
+job:
+  needs:
+    - project: group/other
+      job: build
+      ref: main
+"#;
+        let tasks = scan(".gitlab-ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("group/templates".into(), Some("v1.0".into()))]
+        );
+    }
+
+    #[test]
+    fn test_find_tasks_ignores_github_step_inputs() {
+        let yaml = "steps:\n  - uses: anchore/scan-action@v3\n    with:\n      image: localbuild/app:latest\n";
+        let tasks = scan(".github/workflows/ci.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("anchore/scan-action".into(), Some("v3".into()))]
+        );
+    }
+
+    #[test]
+    fn test_unknown_provider_skips_generic_keys() {
+        let yaml = "ref: main\ntemplate: foo\ntask: Bash@3\nimage: alpine:3\n";
+        let tasks = scan("some/random.yml", yaml);
+        assert_eq!(names(&tasks), vec![("alpine".into(), Some("3".into()))]);
     }
 
     #[test]

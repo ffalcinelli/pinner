@@ -28,22 +28,9 @@ impl RemoteProvider for ReqwestGithubProvider {
     ) -> Result<DependencyRef, PinnerError> {
         let repo = action.repository_path();
         let url = format!("{}/repos/{}/commits/{}", self.base.base_url, repo, tag);
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            let res: RefResponse = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(DependencyRef::from(res.sha))
-        } else {
-            Err(self.base.handle_error(resp, action).await)
+        match self.base.get_json::<RefResponse>(&url, action).await? {
+            Some(res) => Ok(DependencyRef::from(res.sha)),
+            None => Err(self.base.ref_not_found(action, tag)),
         }
     }
 
@@ -53,26 +40,11 @@ impl RemoteProvider for ReqwestGithubProvider {
         key: &str,
     ) -> Result<String, PinnerError> {
         let repo = action.repository_path();
+        // `releases/latest` already skips drafts and pre-releases.
         let url = format!("{}/repos/{}/releases/latest", self.base.base_url, repo);
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            let rel: ReleaseResponse = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(rel.tag_name)
-        } else if resp.status().as_u16() == 404 {
-            let default_branch = self.get_default_branch(action, key).await?;
-            Ok(default_branch.0)
-        } else {
-            Err(self.base.handle_error(resp, action).await)
+        match self.base.get_json::<ReleaseResponse>(&url, action).await? {
+            Some(rel) => Ok(rel.tag_name),
+            None => Ok(self.get_default_branch(action, key).await?.0),
         }
     }
 
@@ -87,24 +59,13 @@ impl RemoteProvider for ReqwestGithubProvider {
         }
 
         let repo = action.repository_path();
-        let url = format!("{}/repos/{}/tags", self.base.base_url, repo);
-        let resp = self
+        let url = format!("{}/repos/{}/tags?per_page=100", self.base.base_url, repo);
+        let tags: Vec<Tag> = self
             .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            let tags: Vec<Tag> = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(tags.into_iter().map(|t| t.name).collect())
-        } else {
-            Err(self.base.handle_error(resp, action).await)
-        }
+            .get_json_pages(&url, action)
+            .await?
+            .unwrap_or_default();
+        Ok(tags.into_iter().map(|t| t.name).collect())
     }
 
     async fn get_default_branch(
@@ -114,22 +75,10 @@ impl RemoteProvider for ReqwestGithubProvider {
     ) -> Result<BranchName, PinnerError> {
         let repo = action.repository_path();
         let url = format!("{}/repos/{}", self.base.base_url, repo);
-        let resp = self
-            .base
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            let repo: RepoResponse = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            Ok(BranchName(repo.default_branch))
-        } else {
-            Ok(BranchName("main".to_string()))
+        match self.base.get_json::<RepoResponse>(&url, action).await? {
+            Some(repo) => Ok(BranchName(repo.default_branch)),
+            // An unknown repository has no default branch; the ref lookup reports it.
+            None => Ok(BranchName("main".to_string())),
         }
     }
 }

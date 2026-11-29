@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- 🔒 **OCI credentials stay with their registry**: `--oci-username`/`--oci-password` used to be sent to every registry named in the scanned files, so a pull request adding `image: evil.example/x:1` could collect them. They now go only to the new `--oci-registry` host (`PINNER_OCI_REGISTRY`, `oci_registry`; default Docker Hub). Token realms must use `https`.
+- 🔒 **Repository config cannot redirect your tokens**: `github_url`, `gitlab_url`, `bitbucket_url`, `forgejo_url`, `circleci_url` and `oci_registry` are ignored, with a warning, when they come from the repository's own `.pinner.toml`/`.pinner.yaml`. Set them on the command line, through `PINNER_*_URL`, or in the global config.
+- 🔒 **No script injection in the GitHub Action**: Action inputs are passed through the environment and a bash argument array instead of being pasted into the script.
+- 🔒 **Pinning the action pins the binary**: The action installs the release matching the `Cargo.toml` of the pinned revision (override with the new `version` input) instead of the newest release.
+- 🔒 **Verified downloads**: Releases publish SHA-256 checksums, and `install.sh`/`install.ps1` refuse an archive that does not match. `install.sh` runs inside a function, so a truncated `curl | sh` download executes nothing, and `install.ps1` no longer closes the calling shell on errors. Use `PINNER_SKIP_CHECKSUM=1` for releases published before checksums.
+- 🔒 **Scanned values cannot rewrite API URLs**: Dependency names and refs containing `..`, `?`, `#`, `%`, `\` or whitespace are rejected before a request is made, so a ref such as `v1/../../other/repo/commits/main` cannot query another repository with your token. Paginated next links are followed only on the API's own host.
+
+### Changed
+- 🧾 **Vetting applies to hashes only**: A bare name in `vetted` (e.g. `actions/checkout`) vetted every hash of that dependency and skipped its OSV re-check. It is now ignored with a warning; use `name@hash`. A bare name in `compromised` still flags every hash. `alpine:3.20@sha256:…` entries now match tagged image references.
+- 🚦 **Distinct exit codes**: `1` when dependencies fail verification, `2` when pinner could not run (configuration, path, network or I/O errors).
+- ❓ **Checks that did not run fail `verify`**: With `--check-osv`, an OSV lookup that fails (and, with `--strict`, an image signature lookup) is reported as *unchecked* and fails verification, instead of leaving the dependency marked as pinned.
+- 🔵 **Orbs**: An orb counts as pinned only at a full `X.Y.Z` version. `pin` resolves `@5`, `@5.1` and `@volatile` to the newest matching published version and keeps the constraint as a comment (`circleci/node@5.10.1 # 5`); `dev:` orbs are reported as unpinned. Offline, floating orbs are skipped with a warning. Pinning reads up to the newest 1000 published versions (previously 100), so old majors of busy orbs still resolve.
+- 🟦 **Azure Pipelines tasks are reported, not rewritten**: Azure does not accept a commit SHA for `task:`. Previously every task was pinned to the SHA of the latest `azure-pipelines-tasks` release, which broke the pipeline. `template:` references are no longer scanned.
+- 🧾 **Strict configuration**: Unknown keys in `.pinner.toml`/`.pinner.yaml` or `PINNER_*` variables are rejected, so a typo cannot silently disable a setting. New `--no-dry-run`, `--no-offline`, `verify --no-check-osv` and `verify --no-strict` flags override `true` values from the configuration.
+- 🧰 **`init` and `install-hook` honor `--yes` and `--dry-run`**: `init --yes` starts with an empty vetted list.
+- 🗂️ **More default paths**: `.gitea/workflows`, `azure-pipelines.yml` and `buildspec.yml` are processed when no `--workflows` are given.
+- ⏱️ **Timeouts and retries**: Every request has a 30 s timeout (10 s to connect) and a `pinner/<version>` User-Agent. A rate-limited request makes at most three attempts (it could make twelve), and CircleCI rate limits stop the run like other providers.
+
+### Fixed
+- 🙈 **`-w .` scanned no CI files**: The walker skipped hidden entries whenever a parent directory was passed, so `.github/`, `.gitlab-ci.yml` and `.circleci/` were never checked and `verify` could pass with nothing verified. A YAML file that cannot be read now makes `verify` fail (it is listed as unchecked) instead of being silently left out.
+- 🧩 **YAML that verify used to misread**: Flow-style entries (`- { uses: a/b@v1 }`) and quoted keys were invisible to `verify`. Mappings, block scalars, anchors and `!reference` tags were read as dependency strings. GitLab `image: { name: … }` was never pinned, and `needs: [{ project, ref }]` was rewritten as if it were an include. Pinning a flow-style entry now keeps its closing braces, and images sharing one flow-style line keep their tags inline (`postgres:14@sha256:…`).
+- 🎯 **Fewer false dependencies**: `with: { image: … }` step inputs are not treated as dependencies. In files of unknown provider, generic keys (`ref`, `task`, `template`) are ignored.
+- 🔁 **Forgejo pinning works**: It called an endpoint that does not exist (`/commits/{ref}`) and now uses `git/commits/{ref}`. The latest release uses `releases/latest`, and GitLab skips upcoming releases.
+- 📄 **Tag lists are paginated**: Only the first page (10–30 tags) was read, so `upgrade --upgrade-strategy major|minor` could pick the wrong tag. GitHub, GitLab, Forgejo and Bitbucket now follow pagination (up to 10 pages). With `--no-cache`, tag lists are fetched fresh for every lookup.
+- 🧪 **No more pre-release upgrades**: `major`/`minor` upgrades no longer move a stable version to a pre-release such as `1.3.0-rc.1`.
+- 🚨 **Errors are no longer hidden**: Rate-limit, authentication and server errors from default-branch, tag-list and release lookups used to be turned into `main` or an empty list. Only a `404` falls back now.
+- 🧭 **Routing**: Any action whose name merely contained `forgejo` was sent to Codeberg. Hosts now match as a prefix (`codeberg.org/…`), and the host is stripped before the API call. The hosts of the configured `--forgejo-url`, `--gitlab-url` and `--bitbucket-url` are recognized too, so `uses: https://git.example.com/org/act@v1` reaches a self-hosted instance. Bitbucket Data Center tag lists parse `displayId`, and branch lookups require an exact name (`main` no longer matches `maintenance`).
+- ♾️ **`--concurrency 0` hung forever**: It is now rejected.
+- 🛑 **No silent writes or skips**: With `--quiet` or a non-text `--format`, `pin`/`upgrade` wrote files without asking; they now require `--yes`. Without a terminal, a prompt used to answer "no" for every file and exit successfully; it now fails with a hint to pass `--yes`.
+- 🧷 **Safer patching**: A file changed on disk while pinner was resolving is skipped instead of overwritten. A failed write no longer aborts the run, so the JSON summary is still printed. Quoted values stay quoted, and a `# 1` inside a `run: |` script is no longer mistaken for a version comment.
+- 🪝 **`install-hook`** writes to the hooks directory git actually uses (`core.hooksPath`, worktrees, submodules), never replaces a hook it did not install without `--yes`, honors `--dry-run`, and runs `pinner verify` without `--quiet`, so a blocked commit says why.
+- 🧹 **`--ignore` no longer hides files**: Patterns were also applied to the file walk, so `--ignore 'actions/*'` skipped every composite action in `.github/actions/`. They now only filter dependencies. A single unreadable or non-UTF-8 YAML file is skipped with a warning instead of failing the scan.
+- 📝 **`scan` keeps your `.pinner.toml`**: It used to re-serialize the file, dropping comments and unknown keys. It now edits the arrays in place, honors `--dry-run` and `--quiet`, leaves `.pinner.yaml` projects alone, and exits with status `1` when compromised dependencies are found.
+- 🔀 **`pr-create`** runs git in the repository containing the workflows, restores a detached HEAD, refuses to reset an existing branch, and prints the URL of the new Pull/Merge Request.
+- ⬆️ **`upgrade -i`** lists orb upgrades, digest refreshes and `commit`-strategy upgrades, and no longer lists dependencies that would not change.
+- ⚙️ **`PINNER_IGNORE=a,b` broke startup**: Comma-separated lists are now accepted in `ignore`/`workflows`.
+
 ## [0.0.21] - 2026-11-12
 
 ### Security

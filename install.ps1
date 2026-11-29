@@ -4,9 +4,9 @@ $Repo = "ffalcinelli/pinner"
 $GithubUrl = "https://github.com/$Repo"
 
 # Detect Architecture
+# `throw` (not `exit`) so a failure never closes the shell running `irm ... | iex`.
 $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'AMD64') { "amd64" } elseif ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { "arm64" } else {
-    Write-Error "Unsupported architecture: $($env:PROCESSOR_ARCHITECTURE)"
-    exit 1
+    throw "Unsupported architecture: $($env:PROCESSOR_ARCHITECTURE)"
 }
 
 $AssetName = "pinner-windows-$Arch"
@@ -37,20 +37,44 @@ if ($env:PINNER_VERSION) {
 }
 
 if (-not $LatestRelease) {
-    Write-Error "Could not determine latest release version."
-    exit 1
+    throw "Could not determine latest release version."
 }
 
-$DownloadUrl = "$GithubUrl/releases/download/$LatestRelease/$AssetName.$Extension"
+$BaseUrl = "$GithubUrl/releases/download/$LatestRelease"
+$DownloadUrl = "$BaseUrl/$AssetName.$Extension"
 
 # Create a temporary directory
 $TempDir = Join-Path $env:TEMP ([Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $TempDir | Out-Null
 
 try {
-    $ZipPath = Join-Path $TempDir "pinner.zip"
+    $ZipPath = Join-Path $TempDir "$AssetName.$Extension"
     Write-Host "Downloading $DownloadUrl..."
-    Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath
+    Invoke-WebRequest -Uri $DownloadUrl -OutFile $ZipPath -UseBasicParsing
+
+    # Verify the archive against the release's published SHA-256 checksum.
+    $SumsPath = Join-Path $TempDir "$AssetName.sha256"
+    $HaveSums = $true
+    try {
+        Invoke-WebRequest -Uri "$BaseUrl/$AssetName.sha256" -OutFile $SumsPath -UseBasicParsing
+    } catch {
+        $HaveSums = $false
+    }
+    if ($HaveSums) {
+        $Expected = Get-Content $SumsPath |
+            ForEach-Object { $parts = $_ -split '\s+', 2; if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq "$AssetName.$Extension") { $parts[0] } } |
+            Select-Object -First 1
+        if (-not $Expected) { throw "$AssetName.sha256 contains no checksum for $AssetName.$Extension." }
+        $Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash
+        if ($Actual -ne $Expected.ToUpperInvariant()) {
+            throw "Checksum mismatch for $AssetName.$Extension (expected $Expected, got $Actual)."
+        }
+        Write-Host "Checksum verified."
+    } elseif ($env:PINNER_SKIP_CHECKSUM -eq '1') {
+        Write-Warning "Release $LatestRelease publishes no checksum; skipping verification (PINNER_SKIP_CHECKSUM=1)."
+    } else {
+        throw "Could not download the checksum for $AssetName.$Extension from release $LatestRelease. Set PINNER_SKIP_CHECKSUM=1 to install an older release without checksums."
+    }
 
     # Extract
     Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force

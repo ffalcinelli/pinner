@@ -15,6 +15,15 @@ pub mod pr;
 pub mod sbom;
 pub mod scan;
 
+/// A remote verification check that could not be completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckKind {
+    /// The OSV vulnerability lookup for a commit.
+    Osv,
+    /// The cosign signature lookup for an image.
+    Signature,
+}
+
 /// The central orchestration point for the Pinner pipeline.
 ///
 /// It connects the three phases of execution:
@@ -82,7 +91,7 @@ impl Pipeline {
         check_osv: bool,
         strict: bool,
     ) -> Result<crate::core::VerificationResult, PinnerError> {
-        let (tasks, _) = self.scanner.collect_tasks(paths).await?;
+        let (tasks, _, skipped_files) = self.scanner.collect_tasks_reporting(paths).await?;
         let formatter = &self.patcher.formatter;
 
         if !formatter.quiet && formatter.format == OutputFormat::Text {
@@ -94,7 +103,11 @@ impl Pipeline {
             .map(|task| {
                 let status = match task.current_tag.as_deref() {
                     Some(tag) if crate::core::is_immutable_ref(tag, &task.key) => {
-                        match formatter.check_hash_security(&task.action.to_string(), tag) {
+                        match formatter.check_ref_security(
+                            &task.action.to_string(),
+                            task.image_tag.as_deref(),
+                            tag,
+                        ) {
                             HashSecurityStatus::Vetted => VerifyStatus::Vetted,
                             HashSecurityStatus::Compromised => VerifyStatus::Compromised,
                             HashSecurityStatus::NotChecked => VerifyStatus::Pinned,
@@ -110,9 +123,17 @@ impl Pipeline {
             })
             .collect();
 
-        if check_osv {
-            self.apply_remote_checks(&mut findings).await;
-        }
+        let mut unchecked = if check_osv {
+            self.apply_remote_checks(&mut findings, strict).await
+        } else {
+            Vec::new()
+        };
+        // A file that could not be read was never checked, so it cannot pass.
+        unchecked.extend(
+            skipped_files
+                .into_iter()
+                .map(|reason| format!("unreadable file ({})", reason)),
+        );
 
         if strict {
             for f in findings
@@ -135,14 +156,32 @@ impl Pipeline {
             }
         }
 
-        Ok(build_verification_result(findings, strict))
+        if !unchecked.is_empty() && !formatter.quiet {
+            eprintln!(
+                "{} {} check(s) could not be completed, so verification cannot pass: {}",
+                "error:".red().bold(),
+                unchecked.len(),
+                unchecked.join(", ")
+            );
+        }
+
+        let mut result = build_verification_result(findings, strict);
+        result.unchecked = unchecked;
+        Ok(result)
     }
 
     /// Queries OSV for pinned commits and checks pinned images for a cosign signature,
     /// downgrading findings accordingly. Identical references are checked once and up
-    /// to `resolver.concurrency` checks run at a time. Lookup failures are reported as
-    /// warnings and leave the finding unchanged.
-    async fn apply_remote_checks(&self, findings: &mut [VerifyFinding]) {
+    /// to `resolver.concurrency` checks run at a time.
+    ///
+    /// Returns the `name@ref` of every reference whose check could not be completed:
+    /// OSV lookups always, signature lookups only in `strict` mode (where an unsigned
+    /// image fails). A check that could not run must never look like a passing one.
+    async fn apply_remote_checks(
+        &self,
+        findings: &mut [VerifyFinding],
+        strict: bool,
+    ) -> Vec<String> {
         let mut targets: Vec<(String, String)> = findings
             .iter()
             .filter(|f| f.status == VerifyStatus::Pinned && f.task.key != "orbs")
@@ -151,7 +190,7 @@ impl Pipeline {
         targets.sort();
         targets.dedup();
 
-        type Outcome = Option<(VerifyStatus, Vec<String>)>;
+        type Outcome = Result<Option<(VerifyStatus, Vec<String>)>, CheckKind>;
         let outcomes: HashMap<(String, String), Outcome> = stream::iter(targets)
             .map(|(action, reference)| async move {
                 let outcome = self.remote_check(&action, &reference).await;
@@ -163,20 +202,32 @@ impl Pipeline {
 
         for f in findings.iter_mut() {
             let key = (f.task.action.to_string(), f.reference().to_string());
-            if let Some(Some((status, advisories))) = outcomes.get(&key) {
+            if let Some(Ok(Some((status, advisories)))) = outcomes.get(&key) {
                 f.status = *status;
                 f.advisories = advisories.clone();
             }
         }
+
+        let mut unchecked: Vec<String> = outcomes
+            .into_iter()
+            .filter(|(_, outcome)| match outcome {
+                Err(CheckKind::Osv) => true,
+                Err(CheckKind::Signature) => strict,
+                Ok(_) => false,
+            })
+            .map(|((action, reference), _)| format!("{}@{}", action, reference))
+            .collect();
+        unchecked.sort();
+        unchecked
     }
 
-    /// Returns the downgraded status (and OSV advisory IDs) for a pinned reference, or
-    /// `None` when the check passes or cannot be completed.
+    /// Returns the downgraded status (and OSV advisory IDs) for a pinned reference,
+    /// `None` when the check passes, or which check could not be completed.
     async fn remote_check(
         &self,
         action: &str,
         reference: &str,
-    ) -> Option<(VerifyStatus, Vec<String>)> {
+    ) -> Result<Option<(VerifyStatus, Vec<String>)>, CheckKind> {
         let quiet = self.patcher.formatter.quiet;
 
         if !crate::core::is_git_sha(reference) {
@@ -187,8 +238,8 @@ impl Pipeline {
                 .verify_provenance(image, reference)
                 .await
             {
-                Ok(true) => None,
-                Ok(false) => Some((VerifyStatus::Unsigned, Vec::new())),
+                Ok(true) => Ok(None),
+                Ok(false) => Ok(Some((VerifyStatus::Unsigned, Vec::new()))),
                 Err(e) => {
                     if !quiet {
                         eprintln!(
@@ -199,7 +250,7 @@ impl Pipeline {
                             e
                         );
                     }
-                    None
+                    Err(CheckKind::Signature)
                 }
             };
         }
@@ -207,11 +258,11 @@ impl Pipeline {
         match self.resolver.assess_commit(reference).await {
             Ok(assessment) => {
                 let status = match assessment.verdict {
-                    OsvVerdict::Clean => return None,
+                    OsvVerdict::Clean => return Ok(None),
                     OsvVerdict::Vulnerable => VerifyStatus::Vulnerable,
                     OsvVerdict::Compromised => VerifyStatus::Compromised,
                 };
-                Some((status, assessment.ids()))
+                Ok(Some((status, assessment.ids())))
             }
             Err(e) => {
                 if !quiet {
@@ -223,7 +274,7 @@ impl Pipeline {
                         e
                     );
                 }
-                None
+                Err(CheckKind::Osv)
             }
         }
     }
@@ -599,8 +650,14 @@ mod tests {
     }
 
     impl crate::patcher::ui::UserInterface for MockPromptUi {
-        fn confirm_patch(&self, _path: &std::path::Path) -> bool {
+        fn confirm_patch(&self, _path: &std::path::Path) -> Result<bool, PinnerError> {
+            Ok(true)
+        }
+        fn auto_confirm(&self) -> bool {
             true
+        }
+        fn select_items(&self, _prompt: &str, items: &[String]) -> Result<Vec<usize>, PinnerError> {
+            Ok((0..items.len()).collect())
         }
         fn report_success(&self, _path: &std::path::Path) {}
         fn report_skipped(&self, _path: &std::path::Path) {}
@@ -789,6 +846,66 @@ mod tests {
             false,
         );
         Pipeline::new(Scanner::new(vec![]), resolver, patcher)
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_verify_fails_on_unreadable_files() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("good.yml"),
+            format!("uses: a/b@{}", "1".repeat(40)),
+        )
+        .unwrap();
+        // Not UTF-8: its dependencies cannot be checked.
+        fs::write(dir.path().join("bad.yml"), [0xff, 0xfe, b'x']).unwrap();
+
+        let res = verify_pipeline(MockRegistryProvider::new(), crate::cli::OutputFormat::Text)
+            .verify(&[dir.path().to_path_buf()], false, false)
+            .await
+            .unwrap();
+        assert!(!res.is_success());
+        assert_eq!(res.unchecked.len(), 1);
+        assert!(res.unchecked[0].contains("bad.yml"), "{:?}", res.unchecked);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn test_pipeline_verify_fails_when_checks_cannot_run() {
+        let dir = tempdir().unwrap();
+        let f = dir.path().join("f.yml");
+        let digest = format!("sha256:{}", "1".repeat(64));
+        fs::write(
+            &f,
+            format!(
+                "steps:\n  - uses: a/b@{}\njobs:\n  j:\n    container: alpine@{}\n",
+                "2".repeat(40),
+                digest
+            ),
+        )
+        .unwrap();
+        // Nothing listens here, so every OSV query fails.
+        std::env::set_var("PINNER_OSV_URL", "http://127.0.0.1:9");
+
+        for strict in [false, true] {
+            let mut registry = MockRegistryProvider::new();
+            registry
+                .expect_verify_provenance()
+                .returning(|_, _| Err(PinnerError::Api("registry down".into())));
+            let res = verify_pipeline(registry, crate::cli::OutputFormat::Text)
+                .verify(std::slice::from_ref(&f), true, strict)
+                .await
+                .unwrap();
+            let commit = format!("a/b@{}", "2".repeat(40));
+            let expected = if strict {
+                vec![commit, format!("alpine@{}", digest)]
+            } else {
+                // Signature checks only matter in strict mode.
+                vec![commit]
+            };
+            assert_eq!(res.unchecked, expected);
+            assert!(!res.is_success());
+        }
+        std::env::remove_var("PINNER_OSV_URL");
     }
 
     #[tokio::test]

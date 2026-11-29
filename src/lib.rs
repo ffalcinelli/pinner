@@ -17,7 +17,10 @@ pub mod scanner;
 pub use cli::{Cli, Commands};
 pub use error::PinnerError;
 pub use patcher::{Formatter, Patcher};
-pub use pipeline::init::{init_project, init_project_with_selection, install_git_hook};
+pub use pipeline::init::{
+    init_project, init_project_with_options, init_project_with_selection, install_git_hook,
+    install_git_hook_with_options, SetupOptions,
+};
 pub use pipeline::Pipeline;
 pub use resolver::{CachedProvider, RegistryProvider, RemoteProvider, Resolver};
 pub use scanner::Scanner;
@@ -36,6 +39,11 @@ pub const DEFAULT_WORKFLOW_PATHS: &[&str] = &[
     ".travis.yml",
     "appveyor.yml",
     ".forgejo/workflows",
+    ".gitea/workflows",
+    "azure-pipelines.yml",
+    "azure-pipelines.yaml",
+    "buildspec.yml",
+    "buildspec.yaml",
 ];
 
 #[doc(hidden)]
@@ -114,6 +122,13 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
     };
     let vetted = references(&config.vetted);
     let compromised = references(&config.compromised);
+    for entry in vetted.iter().filter(|e| !is_vettable_entry(e)) {
+        tracing::warn!(
+            "Ignoring vetted entry `{}`: vetting applies to a reviewed hash, so use `name@hash` \
+             (a bare name no longer vets every hash of a dependency)",
+            entry
+        );
+    }
 
     let formatter = Formatter::new(
         cli.format.clone(),
@@ -160,18 +175,17 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
     match cli.command {
         Commands::Pin => pipeline.pin(&paths).await?,
         Commands::Upgrade { interactive, .. } => pipeline.upgrade(&paths, interactive).await?,
-        Commands::Verify { check_osv, strict } => {
+        Commands::Verify {
+            check_osv, strict, ..
+        } => {
             let result = pipeline.verify(&paths, check_osv, strict).await?;
             if cli.format == crate::cli::OutputFormat::Json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&result)
-                        .map_err(|e| PinnerError::Api(e.to_string()))?
-                );
+                println!("{}", crate::patcher::report::render_json(&result)?);
             }
             if !result.is_success() {
                 return Err(PinnerError::VerificationFailed(
-                    "Some actions are not pinned to a SHA, are compromised, or are not vetted"
+                    "Some dependencies are not pinned, are compromised or vulnerable, are not \
+                     vetted, or could not be checked"
                         .into(),
                 ));
             }
@@ -179,8 +193,14 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
         Commands::Set { action, hash, tag } => {
             pipeline.set(&paths, &action, &hash, tag.as_deref()).await?
         }
-        Commands::InstallHook => install_git_hook()?,
-        Commands::Init => init_project()?,
+        Commands::InstallHook => install_git_hook_with_options(SetupOptions {
+            yes: cli.yes,
+            dry_run: cli.dry_run,
+        })?,
+        Commands::Init => init_project_with_options(SetupOptions {
+            yes: cli.yes,
+            dry_run: cli.dry_run,
+        })?,
         Commands::ExportSbom => pipeline.export_sbom(&paths).await?,
         Commands::Scan { .. } => pipeline.scan(&paths, cli.yes).await?,
         Commands::PrCreate { message, branch } => {
@@ -198,6 +218,15 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
     }
 
     Ok(())
+}
+
+/// Returns true if a `vetted` entry names a hash: a bare hash or `name@hash`.
+fn is_vettable_entry(entry: &str) -> bool {
+    let entry = entry.trim();
+    crate::core::is_hash_ref(entry)
+        || entry
+            .rsplit_once('@')
+            .is_some_and(|(_, h)| crate::core::is_hash_ref(h))
 }
 
 /// Builds the disk-cache namespace from the configured provider URLs, so cached
@@ -422,7 +451,12 @@ mod tests {
         // Run scan with yes=true
         let _guard = TestCwdGuard::new(dir.path());
 
-        pipeline.scan(std::slice::from_ref(&f), true).await.unwrap();
+        // A compromised dependency makes scan fail, after the config is updated.
+        let err = pipeline
+            .scan(std::slice::from_ref(&f), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PinnerError::VerificationFailed(_)), "{err}");
 
         // Check that .pinner.toml was updated
         let toml_content = fs::read_to_string(".pinner.toml").unwrap();
@@ -507,47 +541,6 @@ mod tests {
         let _ = pipeline.scanner();
         let _ = pipeline.resolver();
         let _ = pipeline.patcher();
-    }
-
-    #[tokio::test]
-    async fn test_pipeline_upgrade_interactive() {
-        let dir = tempdir().unwrap();
-        let f = dir.path().join("f.yml");
-        fs::write(&f, "uses: actions/checkout@v3").unwrap();
-
-        let scanner = Scanner::new(vec![]);
-        let mut remote = MockRemoteProvider::new();
-        remote
-            .expect_get_latest_release()
-            .returning(|_, _| Ok("v4".to_string()));
-        remote
-            .expect_get_commit_sha()
-            .returning(|_, tag, _| Ok(crate::core::DependencyRef::GitSha(format!("{}sha", tag))));
-
-        let osv_client = Arc::new(resolver::OsvClient::new(
-            None,
-            false,
-            Duration::from_secs(0),
-        ));
-        let resolver = Resolver::new(
-            Arc::new(remote),
-            Arc::new(MockRegistryProvider::new()),
-            osv_client,
-            UpgradeStrategy::Latest,
-            1,
-        );
-        let ui = Arc::new(crate::patcher::ui::TestUi { response: true });
-        let patcher = Patcher::new(
-            Formatter::new(crate::cli::OutputFormat::Text, true, vec![], vec![], true),
-            ui,
-            false,
-        );
-        let pipeline = Pipeline::new(scanner, resolver, patcher);
-
-        pipeline
-            .upgrade(std::slice::from_ref(&f), true)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -831,10 +824,11 @@ vetted = [
             vec!["listed/d", "mal/b"]
         );
 
-        pipeline()
+        let err = pipeline()
             .scan(std::slice::from_ref(&f), true)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(matches!(err, PinnerError::VerificationFailed(_)), "{err}");
         let config: crate::config::Config =
             toml::from_str(&fs::read_to_string(".pinner.toml").unwrap()).unwrap();
         let refs = |l: Option<Vec<crate::config::SecurityEntry>>| {

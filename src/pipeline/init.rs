@@ -1,16 +1,37 @@
 use crate::error::PinnerError;
 use colored::Colorize;
 use std::fs;
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+
+/// How `init` and `install-hook` may act.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SetupOptions {
+    /// Answer prompts with their safe default (`--yes`): `init` starts with an empty
+    /// vetted list, and `install-hook` may replace a hook it did not install.
+    pub yes: bool,
+    /// Print what would be written instead of writing it (`--dry-run`).
+    pub dry_run: bool,
+}
+
+/// Marker identifying a hook written by pinner, so it can be updated safely.
+const HOOK_MARKER: &str = "# Installed by pinner";
 
 /// Initializes a new `.pinner.toml` configuration file with sensible defaults, using the specified selection for vetted Actions.
 pub fn init_project_with_selection(selection: usize) -> Result<(), PinnerError> {
-    init_project_internal(Some(selection))
+    init_project_internal(Some(selection), false)
 }
 
 /// Initializes a new `.pinner.toml` configuration file with sensible defaults.
 pub fn init_project() -> Result<(), PinnerError> {
-    init_project_internal(None)
+    init_project_with_options(SetupOptions::default())
+}
+
+/// Initializes `.pinner.toml`, prompting for the vetted list unless `options.yes`
+/// is set (an empty list is used then: vetting should be a reviewed choice).
+pub fn init_project_with_options(options: SetupOptions) -> Result<(), PinnerError> {
+    let selection = options.yes.then_some(0);
+    init_project_internal(selection, options.dry_run)
 }
 
 fn print_ci_detection(detected: &[&str]) {
@@ -48,22 +69,25 @@ fn generate_base_config() -> Vec<String> {
     ]
 }
 
-fn get_selection(selection_opt: Option<usize>) -> usize {
-    match selection_opt {
-        Some(s) => s,
-        None => {
-            let options = vec![
-                "None (start empty)",
-                "Default/GitHub (pre-populate with popular GitHub Actions)",
-            ];
-            dialoguer::Select::new()
-                .with_prompt("Select a service to populate the vetted whitelist")
-                .items(&options)
-                .default(1)
-                .interact()
-                .unwrap_or(0)
-        }
+fn get_selection(selection_opt: Option<usize>) -> Result<usize, PinnerError> {
+    if let Some(s) = selection_opt {
+        return Ok(s);
     }
+    if !std::io::stdin().is_terminal() {
+        return Err(PinnerError::Prompt(
+            "cannot ask how to populate the vetted list without a terminal".to_string(),
+        ));
+    }
+    let options = vec![
+        "None (start empty)",
+        "Default/GitHub (pre-populate with popular GitHub Actions)",
+    ];
+    dialoguer::Select::new()
+        .with_prompt("Select a service to populate the vetted whitelist")
+        .items(&options)
+        .default(1)
+        .interact()
+        .map_err(|e| PinnerError::Prompt(e.to_string()))
 }
 
 fn generate_vetted_config(selection: usize) -> Vec<String> {
@@ -141,7 +165,7 @@ fn detect_ci_systems() -> Vec<&'static str> {
     detected
 }
 
-fn init_project_internal(selection_opt: Option<usize>) -> Result<(), PinnerError> {
+fn init_project_internal(selection_opt: Option<usize>, dry_run: bool) -> Result<(), PinnerError> {
     let mut config_lines = generate_base_config();
 
     let detected = detect_ci_systems();
@@ -154,7 +178,7 @@ fn init_project_internal(selection_opt: Option<usize>) -> Result<(), PinnerError
             "ℹ".blue().bold()
         );
     } else {
-        let selection = get_selection(selection_opt);
+        let selection = get_selection(selection_opt)?;
 
         let vetted_lines = generate_vetted_config(selection);
 
@@ -162,6 +186,15 @@ fn init_project_internal(selection_opt: Option<usize>) -> Result<(), PinnerError
             .push("# Vetted (trusted) dependency hashes or references (Whitelist)".to_string());
         config_lines.extend(vetted_lines);
         config_lines.extend(generate_security_config());
+
+        if dry_run {
+            println!(
+                "{} Would create .pinner.toml (dry run):\n\n{}",
+                "ℹ".blue().bold(),
+                config_lines.join("\n")
+            );
+            return Ok(());
+        }
 
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -180,38 +213,90 @@ fn init_project_internal(selection_opt: Option<usize>) -> Result<(), PinnerError
     Ok(())
 }
 
+/// Installs the pre-commit hook with default options.
 pub fn install_git_hook() -> Result<(), PinnerError> {
-    let git_dir = PathBuf::from(".git");
-    if !git_dir.exists() {
-        return Err(PinnerError::Config(
-            "Not a git repository (no .git directory found)".into(),
-        ));
-    }
+    install_git_hook_with_options(SetupOptions::default())
+}
 
-    let hooks_dir = git_dir.join("hooks");
-    if !hooks_dir.exists() {
-        fs::create_dir_all(&hooks_dir)?;
+/// Returns the directory git runs hooks from.
+///
+/// `git rev-parse --git-path hooks` honors `core.hooksPath` (husky, pre-commit) and
+/// works in worktrees and submodules, where `.git` is a file. A plain `.git/hooks`
+/// is used when git itself is unavailable.
+fn hooks_dir() -> Result<PathBuf, PinnerError> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--git-path", "hooks"])
+        .output();
+    if let Ok(out) = output {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Ok(PathBuf::from(path));
+            }
+        }
     }
+    if Path::new(".git").is_dir() {
+        return Ok(PathBuf::from(".git").join("hooks"));
+    }
+    Err(PinnerError::Config(
+        "Not a git repository (no .git directory found)".into(),
+    ))
+}
 
+/// Installs a pre-commit hook that runs `pinner verify`.
+///
+/// An existing hook that pinner did not install is never replaced without
+/// `options.yes`, and `options.dry_run` only reports what would be written.
+pub fn install_git_hook_with_options(options: SetupOptions) -> Result<(), PinnerError> {
+    let hooks_dir = hooks_dir()?;
     let hook_path = hooks_dir.join("pre-commit");
 
-    let hook_content = r#"#!/bin/sh
-# Pinner pre-commit hook: Verify that all actions are pinned to a SHA.
-pinner verify --quiet
-"#;
+    if let Ok(existing) = fs::read_to_string(&hook_path) {
+        let ours = existing.contains(HOOK_MARKER) || existing.contains("# Pinner pre-commit hook");
+        if !ours && !options.yes {
+            return Err(PinnerError::Config(format!(
+                "A pre-commit hook already exists at {}. Add `pinner verify` to it, or pass --yes to replace it",
+                hook_path.display()
+            )));
+        }
+    }
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    // Not --quiet: when verification blocks a commit, the report says why.
+    let hook_content = format!(
+        "#!/bin/sh\n{}\n# Pinner pre-commit hook: Verify that all actions are pinned to a SHA.\nexec pinner verify\n",
+        HOOK_MARKER
+    );
+
+    if options.dry_run {
+        println!(
+            "{} Would install the pre-commit hook at {} (dry run):\n\n{}",
+            "ℹ".blue().bold(),
+            hook_path.display().to_string().cyan(),
+            hook_content
+        );
+        return Ok(());
+    }
+
+    fs::create_dir_all(&hooks_dir)?;
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o755);
+        open.mode(0o755);
     }
 
-    let mut file = options.open(&hook_path)?;
+    let mut file = open.open(&hook_path)?;
     use std::io::Write;
     file.write_all(hook_content.as_bytes())?;
+
+    // `mode` only applies to new files; make a replaced hook executable too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755))?;
+    }
 
     println!(
         "{} Git pre-commit hook installed successfully at {}",
@@ -288,5 +373,90 @@ mod tests {
 
         let hook_path = std::path::PathBuf::from(".git/hooks/pre-commit");
         assert!(hook_path.exists());
+        let content = fs::read_to_string(&hook_path).unwrap();
+        assert!(content.contains("pinner verify") && !content.contains("--quiet"));
+
+        // Re-installing over pinner's own hook is fine.
+        assert!(install_git_hook().is_ok());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_install_git_hook_keeps_foreign_hook() {
+        let dir = tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        fs::create_dir_all(".git/hooks").unwrap();
+        fs::write(".git/hooks/pre-commit", "#!/bin/sh\nnpm test\n").unwrap();
+
+        let err = install_git_hook().unwrap_err();
+        assert!(err.to_string().contains("--yes"), "{err}");
+        assert_eq!(
+            fs::read_to_string(".git/hooks/pre-commit").unwrap(),
+            "#!/bin/sh\nnpm test\n"
+        );
+
+        // Dry run never writes, even with --yes.
+        install_git_hook_with_options(SetupOptions {
+            yes: true,
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(fs::read_to_string(".git/hooks/pre-commit")
+            .unwrap()
+            .contains("npm test"));
+
+        install_git_hook_with_options(SetupOptions {
+            yes: true,
+            dry_run: false,
+        })
+        .unwrap();
+        assert!(fs::read_to_string(".git/hooks/pre-commit")
+            .unwrap()
+            .contains("pinner verify"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_install_git_hook_honors_hooks_path() {
+        let dir = tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.hooksPath", ".husky"]);
+
+        install_git_hook().unwrap();
+        assert!(Path::new(".husky/pre-commit").exists());
+        assert!(!Path::new(".git/hooks/pre-commit").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_init_project_yes_and_dry_run() {
+        let dir = tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+
+        init_project_with_options(SetupOptions {
+            yes: true,
+            dry_run: true,
+        })
+        .unwrap();
+        assert!(!Path::new(".pinner.toml").exists());
+
+        init_project_with_options(SetupOptions {
+            yes: true,
+            dry_run: false,
+        })
+        .unwrap();
+        let content = fs::read_to_string(".pinner.toml").unwrap();
+        // --yes starts with an empty vetted list.
+        assert!(!content.contains("\"actions/setup-node@"));
+        toml::from_str::<crate::config::Config>(&content).unwrap();
     }
 }

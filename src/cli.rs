@@ -84,11 +84,15 @@ pub struct Cli {
     /// Force offline mode, preventing any network requests.
     #[arg(long, global = true, env = "PINNER_OFFLINE")]
     pub offline: bool,
-
+    /// Go online even if the configuration sets `offline = true`.
+    #[arg(long, global = true, conflicts_with = "offline")]
+    pub no_offline: bool,
     /// Print what would be changed without actually modifying any files.
-
     #[arg(short, long, global = true)]
     pub dry_run: bool,
+    /// Write changes even if the configuration sets `dry_run = true`.
+    #[arg(long, global = true, conflicts_with = "dry_run")]
+    pub no_dry_run: bool,
     /// GitHub API Token for authentication.
     #[arg(long, global = true, env = "GITHUB_TOKEN")]
     pub github_token: Option<String>,
@@ -149,7 +153,12 @@ pub struct Cli {
     pub circleci_url: String,
 
     /// Number of concurrent API requests to make.
-    #[arg(long, global = true, env = "PINNER_CONCURRENCY")]
+    #[arg(
+        long,
+        global = true,
+        env = "PINNER_CONCURRENCY",
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
     pub concurrency: Option<usize>,
     /// Actions or images to ignore (e.g., "actions/checkout").
     #[arg(long, global = true, env = "PINNER_IGNORE", value_delimiter = ',')]
@@ -171,6 +180,11 @@ pub struct Cli {
         requires = "oci_username"
     )]
     pub oci_password: Option<String>,
+    /// Registry host that `--oci-username`/`--oci-password` are sent to (e.g. `ghcr.io`).
+    ///
+    /// Explicit credentials are never sent to any other registry. Defaults to Docker Hub.
+    #[arg(long, global = true, env = "PINNER_OCI_REGISTRY")]
+    pub oci_registry: Option<String>,
 }
 
 impl Cli {
@@ -201,9 +215,15 @@ pub enum Commands {
         /// Also check the OSV database for known vulnerabilities and compromised hashes during verification.
         #[arg(long, env = "PINNER_CHECK_OSV", conflicts_with = "offline")]
         check_osv: bool,
+        /// Skip OSV checks even if the configuration sets `check_osv = true`.
+        #[arg(long, conflicts_with = "check_osv")]
+        no_check_osv: bool,
         /// Fail verification if any dependency is not explicitly vetted in the configuration.
         #[arg(long, env = "PINNER_STRICT")]
         strict: bool,
+        /// Disable strict mode even if the configuration sets `strict = true`.
+        #[arg(long, conflicts_with = "strict")]
+        no_strict: bool,
     },
     /// Set a specific action to a specific commit SHA.
     Set {
@@ -269,7 +289,9 @@ mod tests {
             cli.command,
             Commands::Verify {
                 check_osv: false,
-                strict: false
+                strict: false,
+                no_check_osv: false,
+                no_strict: false,
             }
         );
     }
@@ -352,7 +374,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -360,6 +384,7 @@ mod tests {
             circleci_token: None,
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
             format: OutputFormat::Text,
             github_url: "https://api.github.com".to_string(),
             bitbucket_url: "https://api.bitbucket.org/2.0".to_string(),
@@ -388,6 +413,8 @@ mod tests {
             Commands::Verify {
                 check_osv: true,
                 strict: true,
+                no_check_osv: false,
+                no_strict: false,
             }
         );
     }
@@ -402,6 +429,13 @@ mod tests {
     fn test_cli_no_cache_cache_ttl_conflict() {
         let res = Cli::try_parse_from(["pinner", "--no-cache", "--cache-ttl", "3600", "pin"]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_cli_concurrency_must_be_positive() {
+        assert!(Cli::try_parse_from(["pinner", "--concurrency", "0", "pin"]).is_err());
+        let cli = Cli::try_parse_from(["pinner", "--concurrency", "4", "pin"]).unwrap();
+        assert_eq!(cli.concurrency, Some(4));
     }
 
     #[test]

@@ -43,12 +43,25 @@ pub struct UpdateTask {
 /// Capture group 1 holds the version token. It is shared by the scanner (to recover
 /// the logical tag of a pinned dependency) and the patcher (to replace a stale
 /// version comment while keeping any extra annotation that follows it).
+/// The `tag=` and `pin@` prefixes used by other pinning tools are accepted too.
 pub(crate) static VERSION_COMMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^#\s*(v\d[a-zA-Z0-9.\-_+]*|main|\d[a-zA-Z0-9.\-_+]*)\s*(?:#|$)")
+    Regex::new(r"^#\s*(?:tag=|pin@)?(v\d[a-zA-Z0-9.\-_+]*|main|\d[a-zA-Z0-9.\-_+]*)\s*(?:#|$)")
         .expect("Failed to compile VERSION_COMMENT_REGEX")
 });
 
+/// Returns true if dependencies under `key` are container images (or other OCI
+/// artifacts, like Tekton bundles) resolved through a registry, not a repository.
+pub fn is_image_key(key: &str) -> bool {
+    matches!(key, "image" | "container" | "bundle")
+}
+
 impl UpdateTask {
+    /// Returns true if this task refers to a container image or OCI artifact
+    /// rather than a source repository.
+    pub fn is_image(&self) -> bool {
+        self.action.is_docker() || is_image_key(&self.key)
+    }
+
     /// Returns the logical tag of this dependency.
     /// If the current tag is a commit SHA or a Docker digest, it attempts to
     /// extract the tag from a trailing version comment (e.g., `# v1.2.3`).
@@ -65,8 +78,9 @@ impl UpdateTask {
             if let Some(image_tag) = &self.image_tag {
                 return Some(image_tag.clone());
             }
+            // The nearest comment line is the one the patcher refreshes.
             if let Some(preceding) = &self.preceding_comments {
-                for line in preceding.lines() {
+                for line in preceding.lines().rev() {
                     let trimmed = line.trim();
                     if let Some(captures) = VERSION_COMMENT_REGEX.captures(trimmed) {
                         if let Some(m) = captures.get(1) {
@@ -96,13 +110,6 @@ pub struct UpdateResult {
     pub new_sha: DependencyRef,
     /// The new tag (used as a comment for readability).
     pub new_tag: Option<String>,
-}
-
-/// Machine-readable summary of updates.
-#[derive(Serialize)]
-pub struct JsonOutput {
-    /// List of all successful updates.
-    pub updates: Vec<UpdateResult>,
 }
 
 /// Details of a dependency that is not yet pinned to an immutable reference.
@@ -202,19 +209,24 @@ pub struct VerificationResult {
     /// Pinned images without a cosign signature (only checked with OSV checks enabled).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsigned: Vec<UnsignedDependency>,
+    /// `name@ref` of pinned dependencies whose OSV (or, in strict mode, signature)
+    /// check could not be completed. Verification cannot pass while this is non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// Whether strict mode was enabled, which makes unsigned images fail verification.
     #[serde(skip)]
     pub strict: bool,
 }
 
 impl VerificationResult {
-    /// Returns true if nothing is unpinned, compromised, vulnerable or non-vetted and,
-    /// in strict mode, no image is unsigned.
+    /// Returns true if nothing is unpinned, compromised, vulnerable, non-vetted or
+    /// unchecked and, in strict mode, no image is unsigned.
     pub fn is_success(&self) -> bool {
         self.unpinned.is_empty()
             && self.compromised.is_empty()
             && self.vulnerable.is_empty()
             && self.non_vetted.is_empty()
+            && self.unchecked.is_empty()
             && (!self.strict || self.unsigned.is_empty())
     }
 }
@@ -222,6 +234,25 @@ impl VerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_logical_tag_uses_nearest_preceding_comment_and_prefixes() {
+        let task = UpdateTask {
+            current_tag: Some("a".repeat(40)),
+            preceding_comments: Some("# v1\n# v2".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(task.logical_tag().as_deref(), Some("v2"));
+
+        for comment in ["# tag=v4.1.0", "# pin@v4.1.0"] {
+            let task = UpdateTask {
+                current_tag: Some("a".repeat(40)),
+                comment: Some(comment.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(task.logical_tag().as_deref(), Some("v4.1.0"), "{comment}");
+        }
+    }
 
     #[test]
     fn test_verification_result_success() {

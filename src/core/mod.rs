@@ -7,10 +7,10 @@ pub mod dependency;
 pub mod update;
 
 pub use dependency::{
-    is_git_sha, is_hash_ref, is_immutable_ref, is_oci_digest, BranchName, CiProvider,
-    DependencyName, DependencyRef,
+    is_full_version, is_git_sha, is_hash_ref, is_immutable_ref, is_oci_digest, orb_version_matches,
+    BranchName, CiProvider, DependencyName, DependencyRef,
 };
 pub use update::{
-    CompromisedDependency, JsonOutput, NonVettedDependency, UnpinnedDependency, UnsignedDependency,
-    UpdateResult, UpdateTask, VerificationResult, VulnerableDependency,
+    is_image_key, CompromisedDependency, NonVettedDependency, UnpinnedDependency,
+    UnsignedDependency, UpdateResult, UpdateTask, VerificationResult, VulnerableDependency,
 };

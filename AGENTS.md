@@ -60,11 +60,11 @@ Always run these commands from the root directory to verify changes:
 # Build the binary
 cargo build
 
-# Run unit and integration tests
-cargo test
+# Run unit and integration tests (hermetic: no network, no global config)
+cargo test --locked --all-targets --all-features
 
-# Run code linter
-cargo clippy -- -D warnings
+# Run code linter (same flags as CI)
+cargo clippy --locked --all-targets --all-features -- -D warnings
 
 # Check code formatting
 cargo fmt -- --check
@@ -90,19 +90,21 @@ Git hooks are managed via `cargo-husky` (configured in `.cargo-husky/hooks/`):
 - `upgrade`: Upgrades pinned actions/images based on strategy (`latest`, `major`, `minor`, `commit`).
 - `verify`: Verifies all dependencies are pinned, optionally checking OSV (`--check-osv`), enforcing strict rules (`--strict`), and formatting reports (`text`, `json`, `markdown`, `github`, `junit`).
 - `set <action> <hash> [--tag <tag>]`: Forcibly sets an action across workflows to a specific commit SHA (preserves tag comments or overrides with `--tag`).
-- `install-hook`: Installs a git pre-commit verification hook into `.git/hooks/`.
-- `init`: Initializes a default configuration file (`.pinner.toml`).
+- `install-hook`: Installs a git pre-commit hook running `pinner verify` in the directory git runs hooks from (`core.hooksPath` aware); never replaces a foreign hook without `--yes`.
+- `init`: Initializes a default configuration file (`.pinner.toml`); `--yes` starts with an empty vetted list.
 - `export-sbom`: Exports SBOM metadata for CI dependencies.
 - `scan`: Scans workflows and interactively updates `.pinner.toml` with OSV auditing feedback.
 - `pr-create`: Automates git committing, branch creation, pushing, and PR/MR opening.
 - `generate-completion`: Generates tab completion scripts for shells.
 
 ### Global Options:
-- `--workflows` (`-w`): Specify one or more files or directories to process. Defaults to standard CI paths.
-- `--yes` (`-y`): Automatically confirm all replacements without interactive prompt.
-- `--dry-run`: Show diff preview without writing changes to disk.
-- `--quiet` (`-q`): Suppress console output.
-- `--verbose`: Enable detailed debug logging.
+- `--workflows` (`-w`): Specify one or more files or directories to process. Defaults to standard CI paths (`DEFAULT_WORKFLOW_PATHS` in `src/lib.rs`).
+- `--yes` (`-y`): Automatically confirm all replacements without interactive prompt. Required to write with `--quiet` or a non-text `--format`.
+- `--dry-run` (`-d`) / `--no-dry-run`: Show diff preview without writing changes to disk / override `dry_run = true`.
+- `--quiet` (`-q`) / `--verbose` (`-v`): Suppress console output / enable debug logging.
+- `--format <text|json|markdown|github|junit>`, `--offline` / `--no-offline`, `--no-cache`, `--cache-ttl`, `--concurrency`, `--ignore` (dependencies only, never files).
+- Provider tokens and URLs (`--github-token`, `--github-url`, …) and OCI credentials (`--oci-username`, `--oci-password`, `--oci-registry`).
+- The full table is in the README's "CLI Reference" section. Exit status: `1` when verification fails, `2` for any other error.
 
 ---
 
@@ -154,4 +156,5 @@ When making changes, please adhere to these design rules:
    - Use `mockall` for trait mocking in unit tests.
    - Integration tests in `tests/` must use `mockito` for API interception and `tempfile::tempdir()` for filesystem isolation.
    - Annotate integration tests with `#[serial_test::serial]` to prevent async concurrency collisions.
+   - Keep tests hermetic: never reach real hosts (use `mockito`, or `http://127.0.0.1:9` for a refused connection), run CLI tests through the `pinner()` helper in `tests/cli.rs`, and use `TestCwdGuard` so the repository's own `.pinner.toml` is not loaded.
 7. **Documentation & Markdown Update**: Whenever you modify the codebase (such as adding/modifying subcommands, altering pipeline behavior, or changing configuration parameters), you must always update the corresponding markdown documentation (e.g., `README.md`, `docs/`, `docs/llm/`) to keep all documentation accurate and synchronized.

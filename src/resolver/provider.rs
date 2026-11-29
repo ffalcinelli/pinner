@@ -1,19 +1,26 @@
+//! The [`RemoteProvider`] trait implemented by every forge client.
+//!
+//! The supporting pieces live in their own modules and are re-exported here, so
+//! `crate::resolver::provider::*` paths keep working:
+//! [`http`](crate::resolver::http) (client defaults, retries, [`BaseHttpClient`]),
+//! [`cache`](crate::resolver::cache) ([`CachedProvider`]) and
+//! [`routing`](crate::resolver::routing) ([`ProviderRegistry`], [`UnifiedProvider`]).
+
 use crate::core::{BranchName, DependencyName, DependencyRef};
 use crate::error::PinnerError;
-use crate::resolver::azure::ReqwestAzureProvider;
-use crate::resolver::bitbucket::ReqwestBitbucketProvider;
-use crate::resolver::circleci::ReqwestCircleCiProvider;
-use crate::resolver::forgejo::ReqwestForgejoProvider;
-use crate::resolver::github::ReqwestGithubProvider;
-use crate::resolver::gitlab::ReqwestGitLabProvider;
 use async_trait::async_trait;
-use moka::future::Cache;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
-use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+
+pub use crate::resolver::cache::CachedProvider;
+pub(crate) use crate::resolver::cache::{decode_cached_value, encode_cached_value};
+pub(crate) use crate::resolver::http::{
+    encode_path_segment, http_client_builder, with_retries, MAX_PAGES,
+};
+pub use crate::resolver::http::{
+    BaseHttpClient, RateLimitMiddleware, RefResponse, ReleaseResponse, RepoResponse,
+};
+pub use crate::resolver::routing::{
+    ProviderRegistry, ProviderTypeInfo, UnifiedProvider, UnifiedProviderConfig,
+};
 
 /// Trait for interacting with a remote provider (GitHub, Bitbucket, etc.).
 ///
@@ -54,797 +61,143 @@ pub trait RemoteProvider: Send + Sync {
     ) -> Result<BranchName, PinnerError>;
 }
 
-/// A decorator that adds caching to any [`RemoteProvider`].
-///
-/// It uses the `moka` library for high-performance, asynchronous in-memory caching,
-/// and `cacache` for persistent disk-based caching.
-/// This significantly reduces the number of API calls when the same dependency
-/// is used multiple times across different files in a project, and across different runs.
-pub struct CachedProvider<T: RemoteProvider> {
-    inner: T,
-    sha_cache: Cache<(DependencyName, String, String), DependencyRef>,
-    release_cache: Cache<(DependencyName, String), String>,
-    branch_cache: Cache<(DependencyName, String), BranchName>,
-    disk_cache_path: Option<PathBuf>,
-    namespace: String,
-    offline: bool,
-    ttl: Duration,
-}
-
-impl<T: RemoteProvider> CachedProvider<T> {
-    /// Wraps a provider with a cache.
-    ///
-    /// Default TTL for memory caches is 1 hour. Persistent disk cache is stored in the provided path if any.
-    pub fn new(inner: T, disk_cache_path: Option<PathBuf>, offline: bool, ttl: Duration) -> Self {
-        let memory_ttl = if ttl > Duration::from_secs(0) {
-            ttl
-        } else {
-            Duration::from_secs(1)
-        };
-        Self {
-            inner,
-            sha_cache: Cache::builder()
-                .max_capacity(1000)
-                .time_to_live(memory_ttl)
-                .build(),
-            release_cache: Cache::builder()
-                .max_capacity(500)
-                .time_to_live(memory_ttl)
-                .build(),
-            branch_cache: Cache::builder()
-                .max_capacity(500)
-                .time_to_live(memory_ttl)
-                .build(),
-            disk_cache_path,
-            namespace: String::new(),
-            offline,
-            ttl,
-        }
-    }
-
-    /// Scopes disk cache entries to `namespace`, typically derived from the configured
-    /// provider URLs, so results cached for one host (e.g. github.com) are never served
-    /// for another (e.g. a GitHub Enterprise instance) with the same repository names.
-    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
-        self.namespace = namespace.into();
-        self
-    }
-
-    fn disk_key(&self, kind: &str, parts: &[&str]) -> String {
-        let mut key = String::new();
-        if !self.namespace.is_empty() {
-            key.push_str(&self.namespace);
-            key.push('|');
-        }
-        key.push_str(kind);
-        for part in parts {
-            key.push(':');
-            key.push_str(part);
-        }
-        key
-    }
-
-    /// Reads from the disk cache, returning the decoded value if it's within TTL.
-    async fn try_read_disk_cache(&self, disk_key: &str) -> Option<String> {
-        if let Some(path) = &self.disk_cache_path {
-            if let Ok(data) = cacache::read(path, disk_key).await {
-                return decode_cached_value(&data, self.ttl);
-            }
-        }
-        None
-    }
-}
-
-pub(crate) fn encode_cached_value(value: &str) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    format!("{}:{}", now, value)
-}
-
-pub(crate) fn decode_cached_value(data: &[u8], ttl: Duration) -> Option<String> {
-    let s = String::from_utf8_lossy(data);
-    let parts: Vec<&str> = s.splitn(2, ':').collect();
-    if parts.len() == 2 {
-        if let Ok(timestamp) = parts[0].parse::<u64>() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if now >= timestamp && now - timestamp < ttl.as_secs() {
-                return Some(parts[1].to_string());
-            }
-        }
-    }
-    None
-}
-
-#[async_trait]
-impl<T: RemoteProvider> RemoteProvider for CachedProvider<T> {
-    async fn get_commit_sha(
-        &self,
-        action: &DependencyName,
-        tag: &str,
-        key: &str,
-    ) -> Result<DependencyRef, PinnerError> {
-        let mem_key = (action.clone(), tag.to_string(), key.to_string());
-        let disk_key = self.disk_key("sha", &[&action.0, tag, key]);
-        if self.ttl > Duration::from_secs(0) {
-            if let Some(sha) = self.sha_cache.get(&mem_key).await {
-                return Ok(sha);
-            }
-
-            // Try disk cache
-            if let Some(val) = self.try_read_disk_cache(&disk_key).await {
-                let sha = DependencyRef::from(val);
-                self.sha_cache.insert(mem_key, sha.clone()).await;
-                return Ok(sha);
-            }
-        }
-
-        if self.offline {
-            return Err(PinnerError::Offline(format!(
-                "Network request for commit SHA of {}@{} is disabled in offline mode",
-                action, tag
-            )));
-        }
-
-        let sha = self.inner.get_commit_sha(action, tag, key).await?;
-
-        // Update caches
-        if self.ttl > Duration::from_secs(0) {
-            self.sha_cache.insert(mem_key, sha.clone()).await;
-            if let Some(path) = &self.disk_cache_path {
-                let encoded = encode_cached_value(&sha.to_string());
-                let _ = cacache::write(path, &disk_key, encoded.as_bytes()).await;
-            }
-        }
-
-        Ok(sha)
-    }
-
-    async fn get_latest_release(
-        &self,
-        action: &DependencyName,
-        key: &str,
-    ) -> Result<String, PinnerError> {
-        let mem_key = (action.clone(), key.to_string());
-        let disk_key = self.disk_key("release", &[&action.0, key]);
-        if self.ttl > Duration::from_secs(0) {
-            if let Some(tag) = self.release_cache.get(&mem_key).await {
-                return Ok(tag);
-            }
-
-            // Try disk cache
-            if let Some(val) = self.try_read_disk_cache(&disk_key).await {
-                self.release_cache.insert(mem_key, val.clone()).await;
-                return Ok(val);
-            }
-        }
-
-        if self.offline {
-            return Err(PinnerError::Offline(format!(
-                "Network request for latest release of {} is disabled in offline mode",
-                action
-            )));
-        }
-
-        let tag = self.inner.get_latest_release(action, key).await?;
-
-        // Update caches
-        if self.ttl > Duration::from_secs(0) {
-            self.release_cache.insert(mem_key, tag.clone()).await;
-            if let Some(path) = &self.disk_cache_path {
-                let encoded = encode_cached_value(&tag);
-                let _ = cacache::write(path, &disk_key, encoded.as_bytes()).await;
-            }
-        }
-
-        Ok(tag)
-    }
-
-    async fn list_tags(
-        &self,
-        action: &DependencyName,
-        key: &str,
-    ) -> Result<Vec<String>, PinnerError> {
-        if self.offline {
-            return Err(PinnerError::Offline(format!(
-                "Network request for listing tags of {} is disabled in offline mode",
-                action
-            )));
-        }
-        // We don't cache tags list on disk to avoid stale version lists
-        self.inner.list_tags(action, key).await
-    }
-
-    async fn get_default_branch(
-        &self,
-        action: &DependencyName,
-        key: &str,
-    ) -> Result<BranchName, PinnerError> {
-        let mem_key = (action.clone(), key.to_string());
-        let disk_key = self.disk_key("branch", &[&action.0, key]);
-        if self.ttl > Duration::from_secs(0) {
-            if let Some(branch) = self.branch_cache.get(&mem_key).await {
-                return Ok(branch);
-            }
-
-            // Try disk cache
-            if let Some(val) = self.try_read_disk_cache(&disk_key).await {
-                let branch = BranchName(val);
-                self.branch_cache.insert(mem_key, branch.clone()).await;
-                return Ok(branch);
-            }
-        }
-
-        if self.offline {
-            return Err(PinnerError::Offline(format!(
-                "Network request for default branch of {} is disabled in offline mode",
-                action
-            )));
-        }
-
-        let branch = self.inner.get_default_branch(action, key).await?;
-
-        // Update caches
-        if self.ttl > Duration::from_secs(0) {
-            self.branch_cache.insert(mem_key, branch.clone()).await;
-            if let Some(path) = &self.disk_cache_path {
-                let encoded = encode_cached_value(&branch.0);
-                let _ = cacache::write(path, &disk_key, encoded.as_bytes()).await;
-            }
-        }
-
-        Ok(branch)
-    }
-}
-
-/// Returns true if the status and headers mark the response as rate limited:
-/// a 429, or a 403 with an exhausted quota or a `retry-after` header. Other
-/// 403s are permission errors and are not worth retrying.
-fn is_rate_limited(status: reqwest::StatusCode, headers: &HeaderMap) -> bool {
-    match status.as_u16() {
-        429 => true,
-        403 => {
-            headers.contains_key("retry-after")
-                || ["x-ratelimit-remaining", "ratelimit-remaining"]
-                    .iter()
-                    .any(|h| headers.get(*h).is_some_and(|v| v == "0"))
-        }
-        _ => false,
-    }
-}
-
-/// The longest `RateLimitMiddleware` waits before retrying a rate-limited request.
-const MAX_RATE_LIMIT_WAIT_SECS: u64 = 15;
-
-/// Retries rate-limited requests (three attempts in total), waiting as long as `retry-after`
-/// or `x-ratelimit-reset` asks when that fits within `MAX_RATE_LIMIT_WAIT_SECS`.
-pub struct RateLimitMiddleware;
-
-#[async_trait]
-impl reqwest_middleware::Middleware for RateLimitMiddleware {
-    async fn handle(
-        &self,
-        req: reqwest::Request,
-        extensions: &mut http::Extensions,
-        next: reqwest_middleware::Next<'_>,
-    ) -> reqwest_middleware::Result<reqwest::Response> {
-        let mut attempts = 0;
-        loop {
-            let req_to_send = req.try_clone().ok_or_else(|| {
-                reqwest_middleware::Error::middleware(std::io::Error::other(
-                    "Request is not cloneable",
-                ))
-            })?;
-
-            let res = next.clone().run(req_to_send, extensions).await;
-            match &res {
-                Ok(resp) if is_rate_limited(resp.status(), resp.headers()) => {
-                    attempts += 1;
-                    if attempts >= 3 {
-                        return res;
-                    }
-
-                    let mut delay_secs = 2;
-
-                    if let Some(retry_after) = resp.headers().get("retry-after") {
-                        if let Ok(retry_str) = retry_after.to_str() {
-                            if let Ok(secs) = retry_str.parse::<u64>() {
-                                delay_secs = secs;
-                            }
-                        }
-                    } else if let Some(reset) = resp.headers().get("x-ratelimit-reset") {
-                        if let Ok(reset_str) = reset.to_str() {
-                            if let Ok(ts) = reset_str.parse::<i64>() {
-                                let now = jiff::Timestamp::now().as_second();
-                                if ts > now {
-                                    delay_secs = (ts - now) as u64;
-                                }
-                            }
-                        }
-                    }
-
-                    // A reset further away than we are willing to wait (e.g. an exhausted
-                    // hourly quota) will not clear between attempts: fail fast so the
-                    // caller can report when the limit resets.
-                    if delay_secs > MAX_RATE_LIMIT_WAIT_SECS {
-                        return res;
-                    }
-
-                    tracing::warn!(
-                        "Hit rate limit or abuse detection (HTTP {}). Retrying in {} seconds (attempt {}/3)...",
-                        resp.status(),
-                        delay_secs,
-                        attempts
-                    );
-
-                    tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
-                }
-                _ => return res,
-            }
-        }
-    }
-}
-
-/// Shared HTTP client logic for repository providers.
-///
-/// It encapsulates:
-/// - User-Agent and Authorization headers.
-/// - Retry policies (exponential backoff).
-/// - Centralized error handling for rate limits and common API failures.
-pub struct BaseHttpClient {
-    pub client: ClientWithMiddleware,
-    pub base_url: String,
-    /// Environment variable the token is read from, named in error messages.
-    pub token_env_var: String,
-    /// Whether requests are authenticated.
-    pub has_token: bool,
-}
-
-impl BaseHttpClient {
-    /// Creates a new `BaseHttpClient`.
-    ///
-    /// It automatically injects an API token if provided explicitly or via an environment variable.
-    pub fn new(
-        base_url: String,
-        token: Option<String>,
-        token_prefix: &str,
-        env_var: &str,
-    ) -> Result<Self, PinnerError> {
-        let mut h = HeaderMap::new();
-        h.insert(USER_AGENT, HeaderValue::from_static("pinner"));
-
-        // Precedence: explicit token > environment variable. Blank tokens (e.g. an
-        // unset CI secret) count as no token.
-        let token = token
-            .or_else(|| std::env::var(env_var).ok())
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-
-        if let Some(t) = token {
-            let auth_val = if token_prefix.is_empty() {
-                t
-            } else {
-                format!("{} {}", token_prefix, t)
-            };
-            match HeaderValue::from_str(&auth_val) {
-                Ok(auth) => {
-                    h.insert(AUTHORIZATION, auth);
-                }
-                Err(_) => tracing::warn!(
-                    "Ignoring {} token: it contains characters not allowed in an HTTP header",
-                    env_var
-                ),
-            }
-        }
-        let has_token = h.contains_key(AUTHORIZATION);
-
-        let reqwest_client = reqwest::Client::builder()
-            .default_headers(h)
-            .build()
-            .map_err(|e| PinnerError::Api(format!("Failed to build reqwest client: {}", e)))?;
-
-        // 3 retries with exponential backoff to handle transient network issues or temporary glitches.
-        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
-        let client = ClientBuilder::new(reqwest_client)
-            .with(RateLimitMiddleware)
-            .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-            .build();
-
-        Ok(Self {
-            client,
-            base_url,
-            token_env_var: env_var.to_string(),
-            has_token,
-        })
-    }
-
-    /// Describes where the token can be configured, e.g.
-    /// `--github-token, GITHUB_TOKEN or github_token in .pinner.toml`.
-    fn token_sources(&self) -> String {
-        let key = self.token_env_var.to_lowercase();
-        format!(
-            "--{}, {} or {} in .pinner.toml",
-            key.replace('_', "-"),
-            self.token_env_var,
-            key
-        )
-    }
-
-    /// Converts a `reqwest::Response` into a `PinnerError`.
-    ///
-    /// It specifically detects rate limiting (429, a 403 with an exhausted quota or
-    /// `retry-after`, or a 403 whose body mentions a rate limit, as GitHub's secondary
-    /// limits may send no headers) and attempts to parse the `x-ratelimit-reset` or
-    /// `retry-after` headers to provide helpful feedback. Other 401/403 responses are
-    /// reported as authentication failures.
-    pub async fn handle_error(
-        &self,
-        resp: reqwest::Response,
-        action: &DependencyName,
-    ) -> PinnerError {
-        use std::fmt::Write;
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let is_rate_limit = is_rate_limited(status, &headers)
-            || (status.as_u16() == 403
-                && resp
-                    .text()
-                    .await
-                    .is_ok_and(|body| body.to_lowercase().contains("rate limit")));
-        match status.as_u16() {
-            _ if is_rate_limit => {
-                let mut msg = format!(
-                    "API rate limit exceeded (HTTP {}) at {}.",
-                    status, self.base_url
-                );
-
-                // Try to parse the reset timestamp from various headers used by different providers.
-                if let Some(reset) = headers.get("x-ratelimit-reset") {
-                    if let Ok(reset_str) = reset.to_str() {
-                        if let Ok(ts) = reset_str.parse::<i64>() {
-                            if let Ok(dt) = jiff::Timestamp::from_second(ts) {
-                                let _ = write!(
-                                    msg,
-                                    " Rate limit resets at {}.",
-                                    dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-                                );
-                            }
-                        }
-                    }
-                } else if let Some(retry) = headers.get("retry-after") {
-                    if let Ok(retry_str) = retry.to_str() {
-                        let _ = write!(msg, " Retry after {} seconds.", retry_str);
-                    }
-                }
-
-                if !self.has_token {
-                    let _ = write!(msg, " Set {} to increase limits.", self.token_env_var);
-                }
-
-                PinnerError::RateLimit(msg)
-            }
-            401 | 403 if self.has_token => PinnerError::Authentication(format!(
-                "HTTP {} at {}: the token (from {}) was rejected for {}",
-                status,
-                self.base_url,
-                self.token_sources(),
-                action
-            )),
-            401 | 403 => PinnerError::Authentication(format!(
-                "HTTP {} at {}: {} requires authentication. Set {}",
-                status, self.base_url, action, self.token_env_var
-            )),
-            _ => PinnerError::Api(format!(
-                "HTTP {}: Error for action {} at {}",
-                status, action, self.base_url
-            )),
-        }
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct RefResponse {
-    pub sha: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct ReleaseResponse {
-    pub tag_name: String,
-}
-
-#[derive(serde::Deserialize)]
-pub struct RepoResponse {
-    pub default_branch: String,
-}
-
-/// A registry for different remote providers.
-///
-/// It holds a collection of providers and their associated routing metadata
-/// (domains and YAML keys they support).
-#[derive(Clone)]
-pub struct ProviderRegistry {
-    pub providers: Vec<(Arc<dyn RemoteProvider>, ProviderTypeInfo)>,
-}
-
-/// Metadata used to route a dependency request to the correct provider.
-#[derive(Clone)]
-pub struct ProviderTypeInfo {
-    /// Domain names that this provider handles (e.g., ["github.com"]).
-    pub domains: Vec<String>,
-    /// YAML keys that this provider handles (e.g., ["uses", "image"]).
-    pub keys: Vec<String>,
-    /// Human-readable name of the provider.
-    pub variant: String,
-}
-
-impl ProviderRegistry {
-    /// Initializes the registry with default providers based on the provided configuration.
-    pub fn new(config: UnifiedProviderConfig) -> Result<Self, PinnerError> {
-        let mut registry = Self {
-            providers: Vec::new(),
-        };
-
-        // GitHub is the primary provider and also handles Azure tasks (which are hosted on GitHub).
-        registry.register_github(&config)?;
-        registry.register_azure(&config)?;
-        registry.register_bitbucket(&config)?;
-        registry.register_gitlab(&config)?;
-        registry.register_forgejo(&config)?;
-        registry.register_circleci(&config)?;
-
-        Ok(registry)
-    }
-
-    fn register_github(&mut self, config: &UnifiedProviderConfig) -> Result<(), PinnerError> {
-        self.register(
-            Arc::new(ReqwestGithubProvider::new(
-                config.github_url.clone(),
-                config.github_token.clone(),
-            )?) as Arc<dyn RemoteProvider>,
-            ProviderTypeInfo {
-                domains: vec!["github.com".to_string()],
-                keys: vec!["uses".to_string(), "image".to_string()],
-                variant: "GitHub".to_string(),
-            },
-        );
-        Ok(())
-    }
-
-    fn register_azure(&mut self, config: &UnifiedProviderConfig) -> Result<(), PinnerError> {
-        self.register(
-            Arc::new(ReqwestAzureProvider::new(ReqwestGithubProvider::new(
-                config.github_url.clone(),
-                config.github_token.clone(),
-            )?)) as Arc<dyn RemoteProvider>,
-            ProviderTypeInfo {
-                domains: vec![],
-                keys: vec!["task".to_string(), "template".to_string()],
-                variant: "Azure".to_string(),
-            },
-        );
-        Ok(())
-    }
-
-    fn register_bitbucket(&mut self, config: &UnifiedProviderConfig) -> Result<(), PinnerError> {
-        self.register(
-            Arc::new(ReqwestBitbucketProvider::new(
-                config.bitbucket_url.clone(),
-                config.bitbucket_token.clone(),
-            )?) as Arc<dyn RemoteProvider>,
-            ProviderTypeInfo {
-                domains: vec!["bitbucket.org".to_string()],
-                keys: vec!["pipe".to_string(), "image".to_string()],
-                variant: "Bitbucket".to_string(),
-            },
-        );
-        Ok(())
-    }
-
-    fn register_gitlab(&mut self, config: &UnifiedProviderConfig) -> Result<(), PinnerError> {
-        self.register(
-            Arc::new(ReqwestGitLabProvider::new(
-                config.gitlab_url.clone(),
-                config.gitlab_token.clone(),
-            )?) as Arc<dyn RemoteProvider>,
-            ProviderTypeInfo {
-                domains: vec!["gitlab.com".to_string()],
-                keys: vec![
-                    "include".to_string(),
-                    "image".to_string(),
-                    "ref".to_string(),
-                ],
-                variant: "GitLab".to_string(),
-            },
-        );
-        Ok(())
-    }
-
-    fn register_forgejo(&mut self, config: &UnifiedProviderConfig) -> Result<(), PinnerError> {
-        self.register(
-            Arc::new(ReqwestForgejoProvider::new(
-                config.forgejo_url.clone(),
-                config.forgejo_token.clone(),
-            )?) as Arc<dyn RemoteProvider>,
-            ProviderTypeInfo {
-                domains: vec!["codeberg.org".to_string(), "forgejo".to_string()],
-                keys: vec!["uses".to_string(), "image".to_string()],
-                variant: "Forgejo".to_string(),
-            },
-        );
-        Ok(())
-    }
-
-    fn register_circleci(&mut self, config: &UnifiedProviderConfig) -> Result<(), PinnerError> {
-        self.register(
-            Arc::new(ReqwestCircleCiProvider::new(
-                config.circleci_url.clone(),
-                config.circleci_token.clone(),
-            )?) as Arc<dyn RemoteProvider>,
-            ProviderTypeInfo {
-                domains: vec![],
-                keys: vec!["orbs".to_string()],
-                variant: "CircleCi".to_string(),
-            },
-        );
-        Ok(())
-    }
-
-    /// Adds a new provider to the registry.
-    pub fn register(&mut self, provider: Arc<dyn RemoteProvider>, info: ProviderTypeInfo) {
-        self.providers.push((provider, info));
-    }
-
-    /// Selects the best provider for a given YAML key and dependency name.
-    ///
-    /// The routing logic follows this precedence:
-    /// 1. Domain match: If the dependency name contains a known domain (e.g., "gitlab.com"),
-    ///    it uses the corresponding provider.
-    /// 2. Key match: If the YAML key is unique to a provider (e.g., "pipe" -> Bitbucket),
-    ///    it uses that provider.
-    /// 3. Fallback: Defaults to the first registered provider (usually GitHub).
-    pub fn get_provider(&self, key: &str, action: &DependencyName) -> Arc<dyn RemoteProvider> {
-        let action_str = action.0.as_str();
-
-        // 1. Explicit domain routing
-        for (provider, info) in &self.providers {
-            if info.domains.iter().any(|d| action_str.contains(d)) {
-                return provider.clone();
-            }
-        }
-
-        // 2. Key-based routing
-        for (provider, info) in &self.providers {
-            if info.keys.iter().any(|k| k == key) {
-                return provider.clone();
-            }
-        }
-
-        // Fallback to GitHub (first provider usually)
-        self.providers[0].0.clone()
-    }
-}
-
-/// Supported provider types.
-#[derive(Clone)]
-pub enum ProviderType {
-    GitHub(Arc<CachedProvider<ReqwestGithubProvider>>),
-    Bitbucket(Arc<CachedProvider<ReqwestBitbucketProvider>>),
-    GitLab(Arc<CachedProvider<ReqwestGitLabProvider>>),
-    Forgejo(Arc<CachedProvider<ReqwestForgejoProvider>>),
-    CircleCi(Arc<CachedProvider<ReqwestCircleCiProvider>>),
-}
-
-/// Configuration for the UnifiedProvider.
-#[derive(Clone)]
-pub struct UnifiedProviderConfig {
-    pub github_url: String,
-    pub github_token: Option<String>,
-    pub bitbucket_url: String,
-    pub bitbucket_token: Option<String>,
-    pub gitlab_url: String,
-    pub gitlab_token: Option<String>,
-    pub forgejo_url: String,
-    pub forgejo_token: Option<String>,
-    pub circleci_url: String,
-    pub circleci_token: Option<String>,
-    pub disk_cache_path: Option<PathBuf>,
-    pub offline: bool,
-}
-
-impl Default for UnifiedProviderConfig {
-    fn default() -> Self {
-        Self {
-            github_url: "https://api.github.com".to_string(),
-            github_token: None,
-            bitbucket_url: "https://api.bitbucket.org/2.0".to_string(),
-            bitbucket_token: None,
-            gitlab_url: "https://gitlab.com/api/v4".to_string(),
-            gitlab_token: None,
-            forgejo_url: "https://codeberg.org/api/v1".to_string(),
-            forgejo_token: None,
-            circleci_url: "https://circleci.com/api/v2".to_string(),
-            circleci_token: None,
-            disk_cache_path: None,
-            offline: false,
-        }
-    }
-}
-
-/// A provider that dispatches requests to the appropriate CI platform.
-///
-/// It acts as a facade over a `ProviderRegistry`, implementing the `RemoteProvider`
-/// trait by routing each call to the most suitable underlying provider based on
-/// context (YAML key and dependency name).
-#[derive(Clone)]
-pub struct UnifiedProvider {
-    pub registry: ProviderRegistry,
-}
-
-impl UnifiedProvider {
-    /// Creates a new `UnifiedProvider` from the given configuration.
-    pub fn new(config: UnifiedProviderConfig) -> Result<Self, PinnerError> {
-        Ok(Self {
-            registry: ProviderRegistry::new(config)?,
-        })
-    }
-}
-
-#[async_trait]
-impl RemoteProvider for UnifiedProvider {
-    async fn get_commit_sha(
-        &self,
-        action: &DependencyName,
-        tag: &str,
-        key: &str,
-    ) -> Result<DependencyRef, PinnerError> {
-        self.registry
-            .get_provider(key, action)
-            .get_commit_sha(action, tag, key)
-            .await
-    }
-
-    async fn get_latest_release(
-        &self,
-        action: &DependencyName,
-        key: &str,
-    ) -> Result<String, PinnerError> {
-        self.registry
-            .get_provider(key, action)
-            .get_latest_release(action, key)
-            .await
-    }
-
-    async fn list_tags(
-        &self,
-        action: &DependencyName,
-        key: &str,
-    ) -> Result<Vec<String>, PinnerError> {
-        self.registry
-            .get_provider(key, action)
-            .list_tags(action, key)
-            .await
-    }
-
-    async fn get_default_branch(
-        &self,
-        action: &DependencyName,
-        key: &str,
-    ) -> Result<BranchName, PinnerError> {
-        self.registry
-            .get_provider(key, action)
-            .get_default_branch(action, key)
-            .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolver::bitbucket::ReqwestBitbucketProvider;
+    use crate::resolver::forgejo::ReqwestForgejoProvider;
+    use crate::resolver::github::ReqwestGithubProvider;
+    use crate::resolver::gitlab::ReqwestGitLabProvider;
+    use crate::resolver::http::*;
+    use crate::resolver::routing::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
     use reqwest::{Response, StatusCode};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_cached_list_tags_is_shared_and_keeps_fatal_errors() {
+        let mut inner = MockRemoteProvider::new();
+        inner
+            .expect_list_tags()
+            .times(1)
+            .returning(|_, _| Ok(vec!["v1".to_string(), "v2".to_string()]));
+        let cached = CachedProvider::new(inner, None, false, Duration::from_secs(60));
+        let action = DependencyName::from("o/r");
+        let (a, b) = tokio::join!(
+            cached.list_tags(&action, "uses"),
+            cached.list_tags(&action, "uses")
+        );
+        assert_eq!(a.unwrap(), vec!["v1", "v2"]);
+        assert_eq!(b.unwrap(), vec!["v1", "v2"]);
+
+        let mut inner = MockRemoteProvider::new();
+        inner
+            .expect_list_tags()
+            .returning(|_, _| Err(PinnerError::RateLimit("slow down".into())));
+        let cached = CachedProvider::new(inner, None, false, Duration::from_secs(60));
+        let err = cached.list_tags(&action, "uses").await.unwrap_err();
+        assert!(matches!(err, PinnerError::RateLimit(_)) && err.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn test_cached_list_tags_is_not_shared_with_zero_ttl() {
+        let mut inner = MockRemoteProvider::new();
+        inner
+            .expect_list_tags()
+            .times(2)
+            .returning(|_, _| Ok(vec!["v1".to_string()]));
+        let cached = CachedProvider::new(inner, None, false, Duration::ZERO);
+        let action = DependencyName::from("o/r");
+        assert_eq!(cached.list_tags(&action, "uses").await.unwrap(), vec!["v1"]);
+        assert_eq!(cached.list_tags(&action, "uses").await.unwrap(), vec!["v1"]);
+    }
+
+    #[test]
+    fn test_routing_honors_configured_self_hosted_hosts() {
+        let registry = ProviderRegistry::new(UnifiedProviderConfig {
+            forgejo_url: "https://git.example.com".to_string(),
+            gitlab_url: "https://gitlab.example.com:8443".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let route = |name: &str| {
+            let (_, info, action) = registry.route("uses", &DependencyName::from(name)).unwrap();
+            (info.variant.clone(), action.0)
+        };
+        assert_eq!(
+            route("https://git.example.com/org/act"),
+            ("Forgejo".into(), "org/act".into())
+        );
+        assert_eq!(
+            route("gitlab.example.com:8443/group/proj"),
+            ("GitLab".into(), "group/proj".into())
+        );
+        // Codeberg is still recognized next to the configured host.
+        assert_eq!(route("codeberg.org/o/r").0, "Forgejo");
+    }
+
+    #[test]
+    fn test_empty_registry_routes_to_an_error() {
+        let registry = ProviderRegistry {
+            providers: Vec::new(),
+        };
+        assert!(registry
+            .get_provider("uses", &DependencyName::from("o/r"))
+            .is_err());
+    }
+
+    #[test]
+    fn test_validate_url_component() {
+        for ok in [
+            "actions/checkout",
+            "v4.1.0",
+            "release/1.0",
+            "group/sub/proj",
+            "a_b-c.d",
+        ] {
+            assert!(validate_url_component("ref", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "v1/../../other/repo/commits/main",
+            "..",
+            "./x",
+            "v1?x=1",
+            "v1#frag",
+            "v1%2F..",
+            "v 1",
+            "v1\\x",
+            "v1\n",
+        ] {
+            assert!(validate_url_component("ref", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_encode_path_segment() {
+        assert_eq!(encode_path_segment("group/proj"), "group%2Fproj");
+        assert_eq!(encode_path_segment("release/1.0"), "release%2F1.0");
+        assert_eq!(encode_path_segment("v1.2.3-rc_1~x"), "v1.2.3-rc_1~x");
+        assert_eq!(encode_path_segment("a b"), "a%20b");
+    }
+
+    #[tokio::test]
+    async fn test_unified_provider_rejects_traversal_refs() {
+        let provider = UnifiedProvider::new(UnifiedProviderConfig {
+            github_url: "http://127.0.0.1:9".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = provider
+            .get_commit_sha(
+                &DependencyName::from("actions/checkout"),
+                "v1/../../../evil/repo/commits/main",
+                "uses",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not allowed"), "{err}");
+    }
 
     #[test]
     fn test_unified_provider_config_default() {
@@ -856,17 +209,14 @@ mod tests {
         assert_eq!(config.bitbucket_url, "https://api.bitbucket.org/2.0");
         assert_eq!(config.bitbucket_token, None);
 
-        assert_eq!(config.gitlab_url, "https://gitlab.com/api/v4");
+        assert_eq!(config.gitlab_url, "https://gitlab.com");
         assert_eq!(config.gitlab_token, None);
 
-        assert_eq!(config.forgejo_url, "https://codeberg.org/api/v1");
+        assert_eq!(config.forgejo_url, "https://codeberg.org");
         assert_eq!(config.forgejo_token, None);
 
-        assert_eq!(config.circleci_url, "https://circleci.com/api/v2");
+        assert_eq!(config.circleci_url, "https://circleci.com/graphql-unstable");
         assert_eq!(config.circleci_token, None);
-
-        assert_eq!(config.disk_cache_path, None);
-        assert!(!config.offline);
     }
 
     #[test]
@@ -1114,6 +464,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let _m = server
             .mock("GET", "/repos/o/r/tags")
+            .match_query(mockito::Matcher::Any)
             .with_status(200)
             .with_body(r#"[{"name":"v1.0.0"},{"name":"v1.1.0"}]"#)
             .create_async()
@@ -1132,6 +483,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let _m = server
             .mock("GET", "/repos/o/r/tags")
+            .match_query(mockito::Matcher::Any)
             .with_status(500)
             .create_async()
             .await;
@@ -1167,7 +519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_default_branch_fail_fallback() {
+    async fn test_get_default_branch_server_error_is_reported() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
             .mock("GET", "/repos/o/r")
@@ -1175,12 +527,103 @@ mod tests {
             .create_async()
             .await;
 
+        // Only a 404 may fall back to "main"; a server error must not look like success.
         let provider = ReqwestGithubProvider::new(server.url(), None).unwrap();
-        let branch = provider
+        let err = provider
             .get_default_branch(&DependencyName::from("o/r"), "uses")
             .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_is_not_swallowed_by_fallbacks() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(429)
+            .with_header("retry-after", "120")
+            .create_async()
+            .await;
+
+        let action = DependencyName::from("o/r");
+        let forgejo = ReqwestForgejoProvider::new(server.url(), None).unwrap();
+        assert!(forgejo
+            .list_tags(&action, "uses")
+            .await
+            .unwrap_err()
+            .is_fatal());
+        let gitlab = ReqwestGitLabProvider::new(server.url(), None).unwrap();
+        assert!(gitlab
+            .get_latest_release(&action, "uses")
+            .await
+            .unwrap_err()
+            .is_fatal());
+    }
+
+    #[tokio::test]
+    async fn test_list_tags_follows_next_links_on_same_host_only() {
+        let mut server = mockito::Server::new_async().await;
+        let page2 = format!("{}/repos/o/r/tags?per_page=100&page=2", server.url());
+        let _p1 = server
+            .mock("GET", "/repos/o/r/tags?per_page=100")
+            .with_status(200)
+            .with_header("link", &format!(r#"<{page2}>; rel="next""#))
+            .with_body(r#"[{"name":"v1"}]"#)
+            .create_async()
+            .await;
+        let _p2 = server
+            .mock("GET", "/repos/o/r/tags?per_page=100&page=2")
+            .with_status(200)
+            .with_header("link", r#"<https://evil.example/tags?page=3>; rel="next""#)
+            .with_body(r#"[{"name":"v2"}]"#)
+            .create_async()
+            .await;
+
+        let provider = ReqwestGithubProvider::new(server.url(), None).unwrap();
+        let tags = provider
+            .list_tags(&DependencyName::from("o/r"), "uses")
+            .await
             .unwrap();
-        assert_eq!(branch.0, "main");
+        assert_eq!(tags, vec!["v1", "v2"]);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limited_request_is_not_retried_by_both_layers() {
+        let mut server = mockito::Server::new_async().await;
+        let m = server
+            .mock("GET", "/repos/o/r/commits/v1")
+            .with_status(429)
+            .with_header("retry-after", "0")
+            .expect(3)
+            .create_async()
+            .await;
+
+        let provider = ReqwestGithubProvider::new(server.url(), None).unwrap();
+        let err = provider
+            .get_commit_sha(&DependencyName::from("o/r"), "v1", "uses")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PinnerError::RateLimit(_)), "{err}");
+        // Three attempts from RateLimitMiddleware, none added by the retry layer.
+        m.assert_async().await;
+    }
+
+    #[test]
+    fn test_next_page_link() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            reqwest::header::LINK,
+            HeaderValue::from_static(
+                r#"<https://a/x?page=2>; rel="next", <https://a/x?page=9>; rel="last""#,
+            ),
+        );
+        assert_eq!(next_page_link(&h).as_deref(), Some("https://a/x?page=2"));
+        h.insert(
+            reqwest::header::LINK,
+            HeaderValue::from_static(r#"<https://a/x?page=1>; rel="first""#),
+        );
+        assert_eq!(next_page_link(&h), None);
     }
 
     #[test]
@@ -1219,8 +662,14 @@ mod tests {
             .await;
         let _m2 = server
             .mock("GET", "/api/v4/projects/o%2Fr/repository/tags")
+            .match_query(mockito::Matcher::Any)
             .with_status(200)
             .with_body(r#"[{"name":"v2"}]"#)
+            .create_async()
+            .await;
+        let _m3 = server
+            .mock("GET", "/repos/o/r")
+            .with_status(404)
             .create_async()
             .await;
 
@@ -1256,11 +705,11 @@ mod tests {
     #[tokio::test]
     async fn test_unified_provider_error() {
         let unified = UnifiedProvider::new(UnifiedProviderConfig {
-            github_url: "http://invalid".into(),
-            bitbucket_url: "http://invalid".into(),
-            gitlab_url: "http://invalid".into(),
-            forgejo_url: "http://invalid".into(),
-            circleci_url: "http://invalid".into(),
+            github_url: "http://127.0.0.1:9".into(),
+            bitbucket_url: "http://127.0.0.1:9".into(),
+            gitlab_url: "http://127.0.0.1:9".into(),
+            forgejo_url: "http://127.0.0.1:9".into(),
+            circleci_url: "http://127.0.0.1:9".into(),
             ..Default::default()
         })
         .unwrap();
@@ -1351,6 +800,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let _m = server
             .mock("GET", "/api/v4/projects/o%2Fr/releases")
+            .match_query(mockito::Matcher::Any)
             .with_status(200)
             .with_body(r#"[{"tag_name":"v10"}]"#)
             .create_async()
@@ -1368,13 +818,14 @@ mod tests {
     async fn test_forgejo_methods() {
         let mut server = mockito::Server::new_async().await;
         let _m1 = server
-            .mock("GET", "/api/v1/repos/o/r/releases")
+            .mock("GET", "/api/v1/repos/o/r/releases/latest")
             .with_status(200)
-            .with_body(r#"[{"tag_name":"f1"}]"#)
+            .with_body(r#"{"tag_name":"f1"}"#)
             .create_async()
             .await;
         let _m2 = server
             .mock("GET", "/api/v1/repos/o/r/tags")
+            .match_query(mockito::Matcher::Any)
             .with_status(200)
             .with_body(r#"[{"name":"t1"}]"#)
             .create_async()
@@ -1437,7 +888,8 @@ mod tests {
     async fn test_forgejo_provider() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/repos/o/r/commits/v1")
+            .mock("GET", "/api/v1/repos/o/r/git/commits/v1")
+            .match_query(mockito::Matcher::Any)
             .with_status(200)
             .with_body(r#"{"sha":"forgejosha"}"#)
             .create_async()
@@ -1455,7 +907,8 @@ mod tests {
     async fn test_forgejo_provider_error() {
         let mut server = mockito::Server::new_async().await;
         let _m = server
-            .mock("GET", "/api/v1/repos/o/r/commits/v1")
+            .mock("GET", "/api/v1/repos/o/r/git/commits/v1")
+            .match_query(mockito::Matcher::Any)
             .with_status(404)
             .create_async()
             .await;
@@ -1524,7 +977,7 @@ mod tests {
                 "/rest/api/1.0/projects/PROJ/repos/repo/branches?filterText=v1",
             )
             .with_status(200)
-            .with_body(r#"{"values":[{"latestCommit":"branchsha"}]}"#)
+            .with_body(r#"{"values":[{"displayId":"v1","latestCommit":"branchsha"}]}"#)
             .create_async()
             .await;
 
@@ -1563,26 +1016,39 @@ mod tests {
 
     #[test]
     fn test_provider_registry_routing() {
-        let config = UnifiedProviderConfig::default();
-        let registry = ProviderRegistry::new(config).unwrap();
+        let registry = ProviderRegistry::new(UnifiedProviderConfig::default()).unwrap();
+        let route = |key: &str, name: &str| {
+            let (_, info, action) = registry.route(key, &DependencyName::from(name)).unwrap();
+            (info.variant.clone(), action.0)
+        };
 
-        // Domain-based routing (GitLab)
-        let provider =
-            registry.get_provider("image", &DependencyName::from("gitlab.com/group/repo"));
-        assert!(format!("{:?}", Arc::as_ptr(&provider)).is_ascii()); // Just to use provider
+        // Domain routing strips the host.
+        assert_eq!(
+            route("include", "gitlab.com/group/repo"),
+            ("GitLab".into(), "group/repo".into())
+        );
+        assert_eq!(
+            route("uses", "https://codeberg.org/o/r"),
+            ("Forgejo".into(), "o/r".into())
+        );
+        // A name merely containing a provider word is not a domain match.
+        assert_eq!(
+            route("uses", "org/forgejo-release"),
+            ("GitHub".into(), "org/forgejo-release".into())
+        );
+        assert_eq!(
+            route("uses", "evil.com/gitlab.com/x"),
+            ("GitHub".into(), "evil.com/gitlab.com/x".into())
+        );
 
-        // Key-based routing (Bitbucket)
-        let provider =
-            registry.get_provider("pipe", &DependencyName::from("sonarsource/sonarcloud-scan"));
-        assert!(format!("{:?}", Arc::as_ptr(&provider)).is_ascii());
+        // Key-based routing.
+        assert_eq!(route("pipe", "atlassian/x").0, "Bitbucket");
+        assert_eq!(route("orbs", "circleci/node").0, "CircleCi");
+        assert_eq!(route("task", "NodeTool").0, "Azure");
+        assert_eq!(route("ref", "group/proj").0, "GitLab");
 
-        // Key-based routing (CircleCI)
-        let provider = registry.get_provider("orbs", &DependencyName::from("circleci/node"));
-        assert!(format!("{:?}", Arc::as_ptr(&provider)).is_ascii());
-
-        // Fallback (GitHub)
-        let provider = registry.get_provider("uses", &DependencyName::from("actions/checkout"));
-        assert!(format!("{:?}", Arc::as_ptr(&provider)).is_ascii());
+        // Fallback (GitHub).
+        assert_eq!(route("uses", "actions/checkout").0, "GitHub");
     }
 
     #[tokio::test]
@@ -1827,13 +1293,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_unified_provider_fallback() {
-        let unified = UnifiedProvider::new(UnifiedProviderConfig::default()).unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(404)
+            .create_async()
+            .await;
+        let unified = UnifiedProvider::new(UnifiedProviderConfig {
+            github_url: server.url(),
+            ..Default::default()
+        })
+        .unwrap();
         let action = DependencyName::from("o/r");
         let key = "unknown";
 
-        // With the new registry, it falls back to the first provider (GitHub) instead of returning an error
+        // Unknown keys fall back to the first provider (GitHub).
         let res_commit = unified.get_commit_sha(&action, "v1", key).await;
-        assert!(res_commit.is_err()); // Still fails because http://invalid is not reachable in default config if mocked
+        assert!(res_commit.is_err());
 
         let res_branch = unified.get_default_branch(&action, key).await;
         assert_eq!(res_branch.unwrap().0, "main");
