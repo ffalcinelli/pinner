@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.22] - 2026-11-29
+
 ### Security
 - 🔒 **OCI credentials stay with their registry**: `--oci-username`/`--oci-password` used to be sent to every registry named in the scanned files, so a pull request adding `image: evil.example/x:1` could collect them. They now go only to the new `--oci-registry` host (`PINNER_OCI_REGISTRY`, `oci_registry`; default Docker Hub). Token realms must use `https`.
 - 🔒 **Repository config cannot redirect your tokens**: `github_url`, `gitlab_url`, `bitbucket_url`, `forgejo_url`, `circleci_url` and `oci_registry` are ignored, with a warning, when they come from the repository's own `.pinner.toml`/`.pinner.yaml`. Set them on the command line, through `PINNER_*_URL`, or in the global config.
