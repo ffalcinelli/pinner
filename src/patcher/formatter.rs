@@ -7,9 +7,9 @@ use std::fmt::Write;
 
 /// Represents the summary of updates in JSON format.
 #[derive(Serialize)]
-pub struct JsonOutput {
+pub struct JsonOutput<'a> {
     /// List of all successful updates.
-    pub updates: Vec<UpdateResult>,
+    pub updates: &'a [UpdateResult],
 }
 
 /// Security status of a hash.
@@ -201,16 +201,18 @@ impl Formatter {
     }
 
     /// Prints a summary of all updates in the configured format.
-    pub fn print_results(&self, results: &[UpdateResult]) {
+    pub fn print_results(&self, results: &[UpdateResult]) -> Result<(), crate::error::PinnerError> {
         match self.format {
             OutputFormat::Json => {
-                let output = JsonOutput {
-                    updates: results.to_vec(),
-                };
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&output).expect("Failed to serialize JSON output")
-                );
+                let output = JsonOutput { updates: results };
+                // Fails for paths that are not valid UTF-8.
+                let json = serde_json::to_string_pretty(&output).map_err(|e| {
+                    crate::error::PinnerError::Api(format!(
+                        "Failed to serialize JSON output: {}",
+                        e
+                    ))
+                })?;
+                println!("{}", json);
             }
             OutputFormat::Markdown => {
                 println!("\n# Pinner Update Summary\n");
@@ -228,6 +230,7 @@ impl Formatter {
             }
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -440,8 +443,12 @@ mod tests {
             new_tag: Some("v2".to_string()),
         };
 
-        formatter_json.print_results(std::slice::from_ref(&res));
-        formatter_md.print_results(std::slice::from_ref(&res));
+        formatter_json
+            .print_results(std::slice::from_ref(&res))
+            .unwrap();
+        formatter_md
+            .print_results(std::slice::from_ref(&res))
+            .unwrap();
     }
 
     #[test]
@@ -454,7 +461,9 @@ mod tests {
             new_sha: DependencyRef::GitSha("hash3".to_string()),
             new_tag: Some("v2".to_string()),
         };
-        let output = JsonOutput { updates: vec![res] };
+        let output = JsonOutput {
+            updates: std::slice::from_ref(&res),
+        };
         let serialized = serde_json::to_string(&output).unwrap();
         assert!(serialized.contains("actions/checkout"));
         assert!(serialized.contains("hash3"));

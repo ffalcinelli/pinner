@@ -16,6 +16,16 @@ pub fn apply_update(
     content: &mut String,
     res: &UpdateResult,
 ) -> Result<Option<(String, String)>, PinnerError> {
+    Ok(apply_update_at(content, res)?.map(|(_, old, new)| (old, new)))
+}
+
+/// Like [`apply_update`], but also returns the byte offset where the replaced range
+/// starts. It is before `res.task.start` when a version comment on the line above
+/// was refreshed too, which callers need to detect overlapping updates.
+pub fn apply_update_at(
+    content: &mut String,
+    res: &UpdateResult,
+) -> Result<Option<(usize, String, String)>, PinnerError> {
     // Determine the end of the line to capture any existing trailing comments.
     // A CRLF terminator is left outside the replaced range so line endings survive.
     let mut line_end = content[res.task.end..]
@@ -78,8 +88,8 @@ pub fn apply_update(
         format!(" # {}", final_suffix)
     };
 
-    let new_val = if res.task.key == "ref" {
-        format!("{}{}{}{}", res.new_sha, code, new_comment, extra_suffix)
+    let (reference, new_comment) = if res.task.key == "ref" {
+        (res.new_sha.to_string(), new_comment)
     } else if let Some(inline_tag) = &res.task.image_tag {
         // Keep the `name:tag@digest` layout. The tag is already visible inline,
         // so no version comment is added.
@@ -88,17 +98,23 @@ pub fn apply_update(
             .as_deref()
             .filter(|t| !is_hash_ref(t))
             .unwrap_or(inline_tag);
-        format!(
-            "{}:{}@{}{}{}",
-            res.task.action, tag, res.new_sha, code, extra_suffix
+        (
+            format!("{}:{}@{}", res.task.action, tag, res.new_sha),
+            String::new(),
         )
     } else {
         let separator = if res.task.key == "pipe" { ":" } else { "@" };
-        format!(
-            "{}{}{}{}{}{}",
-            res.task.action, separator, res.new_sha, code, new_comment, extra_suffix
+        (
+            format!("{}{}{}", res.task.action, separator, res.new_sha),
+            new_comment,
         )
     };
+    // Keep the quoting of the original value (`ref: 'v1'` -> `ref: '<sha>' # v1`).
+    let reference = match original_quote(content, res) {
+        Some(q) => format!("{q}{reference}{q}"),
+        None => reference,
+    };
+    let new_val = format!("{}{}{}{}", reference, code, new_comment, extra_suffix);
 
     // If the line directly above is a version-only comment (e.g. `# v1`), refresh it
     // as well, keeping any annotation after the version and the original line ending.
@@ -116,8 +132,16 @@ pub fn apply_update(
         let body = prev_line.trim_end_matches(['\n', '\r']);
         let newline = &prev_line[body.len()..];
         let trimmed = body.trim();
+        // Only a line the scanner saw as a YAML comment is refreshed; text inside a
+        // block scalar (e.g. a shell comment in `run: |`) is left alone.
+        let is_yaml_comment = res
+            .task
+            .preceding_comments
+            .as_deref()
+            .and_then(|c| c.lines().last())
+            .is_some_and(|last| last.trim() == trimmed);
 
-        if let Some(mat) = COMMENT_REGEX.find(trimmed) {
+        if let Some(mat) = COMMENT_REGEX.find(trimmed).filter(|_| is_yaml_comment) {
             if !is_hash_ref(new_t) {
                 let indent = &body[..body.len() - body.trim_start().len()];
                 let rest = trimmed[mat.end()..].trim();
@@ -149,7 +173,14 @@ pub fn apply_update(
 
     // Surgically replace the range in the original content string.
     content.replace_range(start_range..line_end, &full_new_text);
-    Ok(Some((full_old_text, full_new_text)))
+    Ok(Some((start_range, full_old_text, full_new_text)))
+}
+
+/// Returns the quote character around the original value, if it was quoted.
+fn original_quote(content: &str, res: &UpdateResult) -> Option<char> {
+    let value = content.get(res.task.start..res.task.end)?;
+    let first = value.chars().next()?;
+    (value.len() >= 2 && matches!(first, '\'' | '"') && value.ends_with(first)).then_some(first)
 }
 
 /// Splits the text after a value into the YAML syntax that follows it (e.g. the
@@ -241,6 +272,32 @@ mod tests {
             format!(
                 "steps:\n  - {{ uses: a/b@{sha} }} # v1\n  - {{ uses: c/d@{sha} }} # v2 # note\n"
             )
+        );
+    }
+
+    #[test]
+    fn test_apply_update_ignores_script_comment_above() {
+        let sha = "1111111111111111111111111111111111111111";
+        let yaml = "steps:\n  - run: |\n      echo hi\n      # 1\n  - uses: a/b@v1\n";
+        let out = pin_all(yaml, ".github/workflows/ci.yml", sha);
+        // The `# 1` line belongs to the shell script and must stay untouched.
+        assert_eq!(
+            out,
+            format!("steps:\n  - run: |\n      echo hi\n      # 1\n  - uses: a/b@{sha} # v1\n")
+        );
+    }
+
+    #[test]
+    fn test_apply_update_keeps_quotes() {
+        let sha = "1111111111111111111111111111111111111111";
+        let out = pin_all(
+            "steps:\n  - uses: 'a/b@v1'\n  - uses: \"c/d@v2\" # note\n",
+            ".github/workflows/ci.yml",
+            sha,
+        );
+        assert_eq!(
+            out,
+            format!("steps:\n  - uses: 'a/b@{sha}' # v1\n  - uses: \"c/d@{sha}\" # v2 # note\n")
         );
     }
 
@@ -515,6 +572,14 @@ mod tests {
     ) -> UpdateResult {
         let start = content.find(value).unwrap();
         let line = content[..start].matches('\n').count() + 1;
+        // Mirror the scanner: a comment-only line right above is a preceding comment.
+        let preceding_comments = content[..start]
+            .lines()
+            .rev()
+            .nth(1)
+            .map(str::trim)
+            .filter(|l| l.starts_with('#'))
+            .map(String::from);
         UpdateResult {
             action: "o/r".into(),
             path: "f.yml".into(),
@@ -527,6 +592,7 @@ mod tests {
                 action: "o/r".into(),
                 current_tag: Some("v1".to_string()),
                 comment: comment.map(String::from),
+                preceding_comments,
                 key: "uses".to_string(),
                 ..Default::default()
             },

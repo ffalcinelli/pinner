@@ -43,8 +43,9 @@ pub struct UpdateTask {
 /// Capture group 1 holds the version token. It is shared by the scanner (to recover
 /// the logical tag of a pinned dependency) and the patcher (to replace a stale
 /// version comment while keeping any extra annotation that follows it).
+/// The `tag=` and `pin@` prefixes used by other pinning tools are accepted too.
 pub(crate) static VERSION_COMMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^#\s*(v\d[a-zA-Z0-9.\-_+]*|main|\d[a-zA-Z0-9.\-_+]*)\s*(?:#|$)")
+    Regex::new(r"^#\s*(?:tag=|pin@)?(v\d[a-zA-Z0-9.\-_+]*|main|\d[a-zA-Z0-9.\-_+]*)\s*(?:#|$)")
         .expect("Failed to compile VERSION_COMMENT_REGEX")
 });
 
@@ -65,8 +66,9 @@ impl UpdateTask {
             if let Some(image_tag) = &self.image_tag {
                 return Some(image_tag.clone());
             }
+            // The nearest comment line is the one the patcher refreshes.
             if let Some(preceding) = &self.preceding_comments {
-                for line in preceding.lines() {
+                for line in preceding.lines().rev() {
                     let trimmed = line.trim();
                     if let Some(captures) = VERSION_COMMENT_REGEX.captures(trimmed) {
                         if let Some(m) = captures.get(1) {
@@ -227,6 +229,25 @@ impl VerificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_logical_tag_uses_nearest_preceding_comment_and_prefixes() {
+        let task = UpdateTask {
+            current_tag: Some("a".repeat(40)),
+            preceding_comments: Some("# v1\n# v2".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(task.logical_tag().as_deref(), Some("v2"));
+
+        for comment in ["# tag=v4.1.0", "# pin@v4.1.0"] {
+            let task = UpdateTask {
+                current_tag: Some("a".repeat(40)),
+                comment: Some(comment.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(task.logical_tag().as_deref(), Some("v4.1.0"), "{comment}");
+        }
+    }
 
     #[test]
     fn test_verification_result_success() {

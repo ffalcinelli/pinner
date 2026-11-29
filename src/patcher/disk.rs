@@ -1,7 +1,7 @@
 use crate::core::UpdateResult;
 use crate::error::PinnerError;
 use crate::patcher::formatter::Formatter;
-use crate::patcher::mutator::apply_update;
+use crate::patcher::mutator::apply_update_at;
 use crate::patcher::ui::UserInterface;
 use colored::Colorize;
 use std::collections::HashMap;
@@ -27,7 +27,8 @@ pub struct Patcher {
 pub struct FilePatch {
     /// Path to the file.
     pub path: PathBuf,
-    /// Content of the file before any changes (only present during dry runs to save memory).
+    /// Content of the file as scanned, before any changes. Used for dry-run diffs
+    /// and to detect files modified on disk since the scan.
     pub original_content: Option<String>,
     /// Content of the file after all changes are applied.
     pub new_content: String,
@@ -81,12 +82,7 @@ impl Patcher {
                 ))
             })?;
 
-            // Only retain original content in dry run mode for diffing output.
-            let original_content = if self.dry_run {
-                Some(content.clone())
-            } else {
-                None
-            };
+            let original_content = Some(content.clone());
 
             let mut changes = Vec::new();
             let mut applied_results = Vec::new();
@@ -94,7 +90,8 @@ impl Patcher {
             // Sort in reverse order of start byte to keep offsets valid during mutation.
             updates.sort_by_key(|a| std::cmp::Reverse(a.task.start));
 
-            // Start of the last update applied; an update reaching past it overlaps it.
+            // Start of the range the last update replaced (which may include a version
+            // comment on the line above); an update reaching past it overlaps it.
             let mut applied_start = usize::MAX;
             for res in updates {
                 if res.task.end > applied_start {
@@ -106,8 +103,8 @@ impl Patcher {
                     );
                     continue;
                 }
-                if let Some((old, new)) = apply_update(&mut content, &res)? {
-                    applied_start = res.task.start;
+                if let Some((start, old, new)) = apply_update_at(&mut content, &res)? {
+                    applied_start = start;
                     changes.push((old, new));
                     applied_results.push(res);
                 }
@@ -137,59 +134,92 @@ impl Patcher {
     /// - Write changes to disk (unless `dry_run` is true).
     pub async fn apply_patches(&self, patches: Vec<FilePatch>) -> Result<(), PinnerError> {
         let mut all_results = Vec::new();
+        let interactive =
+            !self.formatter.quiet && self.formatter.format == crate::cli::OutputFormat::Text;
+
+        // Quiet mode and machine-readable formats cannot show the diff or a prompt,
+        // so they only write when confirmation was given up front.
+        if !interactive && !self.dry_run && !patches.is_empty() && !self.ui.auto_confirm() {
+            return Err(PinnerError::Prompt(
+                "changes cannot be confirmed interactively with --quiet or a non-text --format"
+                    .to_string(),
+            ));
+        }
+
+        // Write failures are collected so the remaining files are still processed and
+        // the summary of what was written is still printed.
+        let mut write_errors: Vec<String> = Vec::new();
 
         for patch in patches {
-            if !self.formatter.quiet && self.formatter.format == crate::cli::OutputFormat::Text {
+            if interactive {
                 println!(
                     "\n{} {}",
                     "File:".bold(),
                     patch.path.display().to_string().cyan()
                 );
+            }
 
-                if self.dry_run {
+            if self.dry_run {
+                if interactive {
                     print!(
                         "{}",
                         self.formatter.format_diff(
-                            patch
-                                .original_content
-                                .as_deref()
-                                .expect("original_content missing during diff format"),
+                            patch.original_content.as_deref().unwrap_or_default(),
                             &patch.new_content,
                             &patch.results
                         )
                     );
-                    // In dry-run, we still want to report the "would-be" results.
-                    all_results.extend(patch.results);
-                } else {
-                    for (i, (old, new)) in patch.changes.iter().enumerate() {
-                        let res = &patch.results[i];
-                        let status = self
-                            .formatter
-                            .check_hash_security(&res.action.to_string(), &res.new_sha.to_string());
-                        print!("{}", self.formatter.format_inline_diff(old, new, status));
-                    }
+                }
+                // In dry-run, we still want to report the "would-be" results.
+                all_results.extend(patch.results);
+                continue;
+            }
 
-                    if self.ui.confirm_patch(&patch.path) {
-                        write_atomic(&patch.path, &patch.new_content)?;
+            if interactive {
+                for (i, (old, new)) in patch.changes.iter().enumerate() {
+                    let res = &patch.results[i];
+                    let status = self
+                        .formatter
+                        .check_hash_security(&res.action.to_string(), &res.new_sha.to_string());
+                    print!("{}", self.formatter.format_inline_diff(old, new, status));
+                }
+                if !self.ui.confirm_patch(&patch.path)? {
+                    self.ui.report_skipped(&patch.path);
+                    continue;
+                }
+            }
+
+            match write_patch(&patch) {
+                Ok(true) => {
+                    if interactive {
                         self.ui.report_success(&patch.path);
-                        all_results.extend(patch.results);
-                    } else {
+                    }
+                    all_results.extend(patch.results);
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        "Skipping {}: it changed on disk while pinner was running; run pinner again",
+                        patch.path.display()
+                    );
+                    if interactive {
                         self.ui.report_skipped(&patch.path);
                     }
                 }
-            } else if !self.dry_run {
-                // Non-text mode (e.g. JSON) or quiet mode: apply silently.
-                write_atomic(&patch.path, &patch.new_content)?;
-                all_results.extend(patch.results);
-            } else if self.dry_run {
-                // In dry-run but non-text mode (e.g. JSON), we still want the results.
-                all_results.extend(patch.results);
+                Err(e) => write_errors.push(format!("{}: {}", patch.path.display(), e)),
             }
         }
 
-        self.formatter.print_results(&all_results);
+        self.formatter.print_results(&all_results)?;
 
-        Ok(())
+        if write_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(PinnerError::Io(std::io::Error::other(format!(
+                "failed to write {} file(s): {}",
+                write_errors.len(),
+                write_errors.join("; ")
+            ))))
+        }
     }
 
     /// High-level entry point to calculate and apply changes in one go.
@@ -201,6 +231,19 @@ impl Patcher {
         let patches = self.calculate_patches(results, file_contents)?;
         self.apply_patches(patches).await
     }
+}
+
+/// Writes a patch unless the file changed on disk since it was scanned (e.g. it was
+/// edited, or a `git checkout` ran, while pinner was resolving). Returns `Ok(false)`
+/// when the file was left alone for that reason.
+fn write_patch(patch: &FilePatch) -> Result<bool, PinnerError> {
+    if let Some(original) = &patch.original_content {
+        if fs::read_to_string(&patch.path)? != *original {
+            return Ok(false);
+        }
+    }
+    write_atomic(&patch.path, &patch.new_content)?;
+    Ok(true)
 }
 
 /// Replaces the contents of `path` atomically.
@@ -280,6 +323,80 @@ mod tests {
         assert!(patches[0]
             .new_content
             .contains("actions/checkout@hashv3 # v3"));
+    }
+
+    fn checkout_update(path: &Path) -> UpdateResult {
+        UpdateResult {
+            task: UpdateTask {
+                path: path.to_path_buf(),
+                start: 6,
+                end: 25,
+                line: 1,
+                column: 7,
+                action: "actions/checkout".into(),
+                current_tag: Some("v3".to_string()),
+                comment: None,
+                preceding_comments: None,
+                image_tag: None,
+                key: "uses".to_string(),
+                provider: CiProvider::GitHub,
+            },
+            action: "actions/checkout".into(),
+            path: path.to_path_buf(),
+            old_tag: Some("v3".to_string()),
+            new_sha: DependencyRef::GitSha("hashv3".to_string()),
+            new_tag: Some("v3".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_apply_patches_unattended_requires_yes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ci.yml");
+        let content = "uses: actions/checkout@v3".to_string();
+        fs::write(&path, &content).unwrap();
+
+        for (format, quiet) in [(OutputFormat::Json, false), (OutputFormat::Text, true)] {
+            let formatter = Formatter::new(format.clone(), quiet, vec![], vec![], true);
+            // `response: false` means no up-front confirmation (no --yes).
+            let patcher = Patcher::new(formatter, Arc::new(TestUi { response: false }), false);
+            let contents = HashMap::from([(path.clone(), content.clone())]);
+            let err = patcher
+                .apply_changes(vec![checkout_update(&path)], contents)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PinnerError::Prompt(_)), "{err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+
+        // With --yes the same run writes the file.
+        let formatter = Formatter::new(OutputFormat::Json, false, vec![], vec![], true);
+        let patcher = Patcher::new(formatter, Arc::new(TestUi { response: true }), false);
+        let contents = HashMap::from([(path.clone(), content.clone())]);
+        patcher
+            .apply_changes(vec![checkout_update(&path)], contents)
+            .await
+            .unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("@hashv3 # v3"));
+    }
+
+    #[tokio::test]
+    async fn test_apply_patches_skips_files_changed_since_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ci.yml");
+        let scanned = "uses: actions/checkout@v3".to_string();
+        // The file is edited after the scan but before the write.
+        let edited = "uses: actions/checkout@v3 # edited meanwhile\n".to_string();
+        fs::write(&path, &edited).unwrap();
+
+        let formatter = Formatter::new(OutputFormat::Json, false, vec![], vec![], true);
+        let patcher = Patcher::new(formatter, Arc::new(TestUi { response: true }), false);
+        let contents = HashMap::from([(path.clone(), scanned)]);
+        patcher
+            .apply_changes(vec![checkout_update(&path)], contents)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
     }
 
     #[test]

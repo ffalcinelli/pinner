@@ -644,7 +644,10 @@ mod tests {
     }
 
     impl crate::patcher::ui::UserInterface for MockPromptUi {
-        fn confirm_patch(&self, _path: &std::path::Path) -> bool {
+        fn confirm_patch(&self, _path: &std::path::Path) -> Result<bool, PinnerError> {
+            Ok(true)
+        }
+        fn auto_confirm(&self) -> bool {
             true
         }
         fn report_success(&self, _path: &std::path::Path) {}

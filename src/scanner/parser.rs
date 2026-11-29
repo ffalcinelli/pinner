@@ -2,6 +2,7 @@ use crate::core::UpdateTask;
 use crate::core::{is_hash_ref, CiProvider, DependencyName};
 use crate::error::PinnerError;
 use globset::Glob;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator};
@@ -306,8 +307,7 @@ pub fn find_tasks(
         ignore_list,
     };
 
-    let content_str = std::str::from_utf8(content).unwrap_or("");
-    let lines: Vec<&str> = content_str.lines().collect();
+    let comment_rows = standalone_comment_rows(node, content);
 
     // We keep track of the last value found to associate it with a potential comment
     // on the same line. Because tree-sitter queries can return captures in sequence,
@@ -328,7 +328,7 @@ pub fn find_tasks(
                 // push it now.
                 if let Some((start, end, value, pos, key)) = last_value.take() {
                     let task_line = pos.row + 1;
-                    let preceding_comments = collect_preceding_comments(&lines, task_line);
+                    let preceding_comments = collect_preceding_comments(&comment_rows, task_line);
                     if let Some(mut task) = create_task(
                         ctx,
                         Position {
@@ -394,7 +394,7 @@ pub fn find_tasks(
                 if let Some((start, end, value, pos, key)) = last_value.take() {
                     let comment_node = cap.node;
                     let task_line = pos.row + 1;
-                    let preceding_comments = collect_preceding_comments(&lines, task_line);
+                    let preceding_comments = collect_preceding_comments(&comment_rows, task_line);
                     // Check if the comment is on the same line as the buffered value.
                     if comment_node.start_position().row == pos.row {
                         let comment_text =
@@ -439,7 +439,7 @@ pub fn find_tasks(
 
     if let Some((start, end, value, pos, key)) = last_value {
         let task_line = pos.row + 1;
-        let preceding_comments = collect_preceding_comments(&lines, task_line);
+        let preceding_comments = collect_preceding_comments(&comment_rows, task_line);
         if let Some(mut task) = create_task(
             ctx,
             Position {
@@ -459,27 +459,49 @@ pub fn find_tasks(
     Ok(results)
 }
 
-fn collect_preceding_comments(lines: &[&str], line: usize) -> Option<String> {
-    if line < 2 {
-        return None;
-    }
-
-    let mut collected = Vec::new();
-    let mut curr_idx = line - 2;
-
-    loop {
-        let trimmed = lines[curr_idx].trim();
-        if trimmed.starts_with('#') {
-            collected.push(trimmed.to_string());
-            if curr_idx == 0 {
-                break;
+/// Maps each row holding a YAML comment on its own line to the comment text.
+///
+/// Only real comment nodes count: a `# v1` line inside a block scalar (such as a
+/// shell comment in `run: |`) is script content, not a YAML comment.
+fn standalone_comment_rows(root: Node, content: &[u8]) -> HashMap<usize, String> {
+    let mut rows = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "comment" {
+            let start = node.start_byte();
+            let line_start = content[..start]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |p| p + 1);
+            if content[line_start..start]
+                .iter()
+                .all(|b| b.is_ascii_whitespace())
+            {
+                let text = node.utf8_text(content).unwrap_or("").trim().to_string();
+                rows.insert(node.start_position().row, text);
             }
-            curr_idx -= 1;
-        } else {
-            break;
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    rows
+}
+
+/// Collects the comment lines directly above the 1-based `line`, top to bottom.
+fn collect_preceding_comments(
+    comment_rows: &HashMap<usize, String>,
+    line: usize,
+) -> Option<String> {
+    let mut collected = Vec::new();
+    let mut row = line.checked_sub(2)?;
+    while let Some(text) = comment_rows.get(&row) {
+        collected.push(text.clone());
+        match row.checked_sub(1) {
+            Some(r) => row = r,
+            None => break,
         }
     }
-
     if collected.is_empty() {
         None
     } else {

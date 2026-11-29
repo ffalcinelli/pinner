@@ -1,5 +1,6 @@
 use colored::Colorize;
 use dialoguer::Confirm;
+use std::io::IsTerminal;
 use std::path::Path;
 
 /// Trait for user interactions during the patching process.
@@ -8,7 +9,14 @@ use std::path::Path;
 /// non-interactive CI, or automated testing).
 pub trait UserInterface: Send + Sync {
     /// Asks the user for confirmation before applying a patch to a file.
-    fn confirm_patch(&self, path: &Path) -> bool;
+    ///
+    /// Returns an error when no answer can be obtained (e.g. no terminal is
+    /// attached), so a non-interactive run never silently skips every file.
+    fn confirm_patch(&self, path: &Path) -> Result<bool, crate::error::PinnerError>;
+    /// Returns true if patches may be applied without asking (`--yes`). Quiet
+    /// mode and machine-readable formats cannot show a prompt, so they write
+    /// changes only when this is true.
+    fn auto_confirm(&self) -> bool;
     /// Reports success after updating a file.
     fn report_success(&self, path: &Path);
     /// Reports that a file was skipped (user declined confirmation).
@@ -34,9 +42,15 @@ impl ConsoleUi {
 }
 
 impl UserInterface for ConsoleUi {
-    fn confirm_patch(&self, path: &Path) -> bool {
+    fn confirm_patch(&self, path: &Path) -> Result<bool, crate::error::PinnerError> {
         if self.yes {
-            return true;
+            return Ok(true);
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(crate::error::PinnerError::Prompt(format!(
+                "cannot ask whether to apply changes to {} without a terminal",
+                path.display()
+            )));
         }
 
         Confirm::new()
@@ -47,7 +61,11 @@ impl UserInterface for ConsoleUi {
             ))
             .default(false)
             .interact()
-            .unwrap_or(false)
+            .map_err(|e| crate::error::PinnerError::Prompt(e.to_string()))
+    }
+
+    fn auto_confirm(&self) -> bool {
+        self.yes
     }
 
     fn report_success(&self, _path: &Path) {
@@ -116,7 +134,11 @@ pub struct TestUi {
 
 #[cfg(test)]
 impl UserInterface for TestUi {
-    fn confirm_patch(&self, _path: &Path) -> bool {
+    fn confirm_patch(&self, _path: &Path) -> Result<bool, crate::error::PinnerError> {
+        Ok(self.response)
+    }
+
+    fn auto_confirm(&self) -> bool {
         self.response
     }
 
@@ -139,7 +161,9 @@ mod tests {
     #[test]
     fn test_console_ui_confirm_patch_yes() {
         let ui = ConsoleUi::new(true);
-        assert!(ui.confirm_patch(Path::new("dummy.yaml")));
+        assert!(ui.confirm_patch(Path::new("dummy.yaml")).unwrap());
+        assert!(ui.auto_confirm());
+        assert!(!ConsoleUi::new(false).auto_confirm());
     }
 
     #[test]
