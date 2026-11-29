@@ -114,9 +114,10 @@ impl UserInterface for ConsoleUi {
             return Ok(results);
         }
 
-        // Filter out results where new_tag is None (no upgrade available)
-        // or new_tag matches old_tag
-        results.retain(|r| r.new_tag.is_some() && r.new_tag != r.old_tag);
+        // Keep only results that change the reference written in the file. Comparing
+        // tags would hide orb upgrades (no tag), digest refreshes of the same tag and
+        // `commit`-strategy upgrades, and would list pinned no-ops.
+        results.retain(|r| r.task.current_tag.as_deref() != Some(r.new_sha.to_string().as_str()));
 
         if results.is_empty() {
             println!(
@@ -128,8 +129,13 @@ impl UserInterface for ConsoleUi {
 
         let mut items = Vec::new();
         for r in &results {
-            let old = r.old_tag.as_deref().unwrap_or("latest");
-            let new = r.new_tag.as_deref().unwrap_or("unknown");
+            let old = r
+                .task
+                .logical_tag()
+                .or_else(|| r.old_tag.clone())
+                .unwrap_or_else(|| "latest".to_string());
+            let new_sha = r.new_sha.to_string();
+            let new = r.new_tag.as_deref().unwrap_or(&new_sha);
             items.push(format!(
                 "{}@{} -> {} ({})",
                 r.action.to_string().yellow(),
@@ -230,13 +236,17 @@ mod tests {
     #[test]
     fn test_console_ui_prompt_upgrade_no_updates() {
         let ui = ConsoleUi::new(true);
+        // Already pinned to the resolved commit: nothing to upgrade.
         let results = vec![UpdateResult {
-            task: UpdateTask::default(),
+            task: UpdateTask {
+                current_tag: Some("hash1".to_string()),
+                ..Default::default()
+            },
             action: DependencyName::from("actions/checkout"),
             path: PathBuf::from("dummy.yaml"),
-            old_tag: Some("v3".to_string()),
+            old_tag: Some("hash1".to_string()),
             new_sha: DependencyRef::GitSha("hash1".to_string()),
-            new_tag: Some("v3".to_string()), // same tag
+            new_tag: Some("v3".to_string()),
         }];
         let res = ui.prompt_upgrade(results).unwrap();
         assert!(res.is_empty());
