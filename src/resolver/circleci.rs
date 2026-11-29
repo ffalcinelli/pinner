@@ -2,7 +2,7 @@ use crate::core::{BranchName, DependencyName, DependencyRef};
 use crate::error::PinnerError;
 use crate::resolver::provider::RemoteProvider;
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::policies::ExponentialBackoff;
 use reqwest_retry::RetryTransientMiddleware;
@@ -17,9 +17,12 @@ pub struct ReqwestCircleCiProvider {
 impl ReqwestCircleCiProvider {
     pub fn new(base_url: String, token: Option<String>) -> Result<Self, PinnerError> {
         let mut h = HeaderMap::new();
-        h.insert(USER_AGENT, HeaderValue::from_static("pinner"));
 
-        let token = token.or_else(|| std::env::var("CIRCLECI_TOKEN").ok());
+        // Blank tokens (e.g. an unset CI secret) count as no token.
+        let token = token
+            .or_else(|| std::env::var("CIRCLECI_TOKEN").ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
 
         if let Some(t) = token {
             // CircleCI GraphQL API supports both Circle-Token header and Authorization header.
@@ -33,7 +36,7 @@ impl ReqwestCircleCiProvider {
             }
         }
 
-        let reqwest_client = reqwest::Client::builder()
+        let reqwest_client = crate::resolver::provider::http_client_builder()
             .default_headers(h)
             .build()
             .map_err(|e| PinnerError::Api(format!("Failed to build reqwest client: {}", e)))?;

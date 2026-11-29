@@ -171,6 +171,11 @@ pub struct Cli {
         requires = "oci_username"
     )]
     pub oci_password: Option<String>,
+    /// Registry host that `--oci-username`/`--oci-password` are sent to (e.g. `ghcr.io`).
+    ///
+    /// Explicit credentials are never sent to any other registry. Defaults to Docker Hub.
+    #[arg(long, global = true, env = "PINNER_OCI_REGISTRY")]
+    pub oci_registry: Option<String>,
 }
 
 impl Cli {
@@ -360,6 +365,7 @@ mod tests {
             circleci_token: None,
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
             format: OutputFormat::Text,
             github_url: "https://api.github.com".to_string(),
             bitbucket_url: "https://api.bitbucket.org/2.0".to_string(),

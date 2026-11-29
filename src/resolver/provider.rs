@@ -8,7 +8,7 @@ use crate::resolver::github::ReqwestGithubProvider;
 use crate::resolver::gitlab::ReqwestGitLabProvider;
 use async_trait::async_trait;
 use moka::future::Cache;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use std::path::PathBuf;
@@ -52,6 +52,56 @@ pub trait RemoteProvider: Send + Sync {
         action: &DependencyName,
         key: &str,
     ) -> Result<BranchName, PinnerError>;
+}
+
+/// Timeout for a whole HTTP request, so a stalled server cannot hang a run.
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for establishing a connection.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Returns a `reqwest` client builder with the defaults every pinner client uses:
+/// the `pinner` User-Agent, plus request and connect timeouts.
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("pinner/", env!("CARGO_PKG_VERSION")))
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+}
+
+/// Rejects a repository name or ref that could change the meaning of the API URL
+/// it is interpolated into.
+///
+/// Both come from scanned YAML, so a value such as `v1/../../other/repo/commits/main`
+/// could otherwise make an authenticated request for a different repository, and
+/// `?` or `#` would truncate the path. Valid git refs and repository names never
+/// contain these characters.
+pub(crate) fn validate_url_component(kind: &str, value: &str) -> Result<(), PinnerError> {
+    let unsafe_char = value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '%' | '\\'));
+    let traversal = value.split('/').any(|seg| seg == ".." || seg == ".");
+    if value.is_empty() || unsafe_char || traversal {
+        return Err(PinnerError::Api(format!(
+            "Refusing to resolve {} '{}': it contains characters that are not allowed",
+            kind, value
+        )));
+    }
+    Ok(())
+}
+
+/// Percent-encodes every byte outside the RFC 3986 unreserved set, so the value
+/// can be used as a single URL path segment (e.g. a GitLab ref `release/1.0`
+/// becomes `release%2F1.0`).
+pub(crate) fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
 }
 
 /// A decorator that adds caching to any [`RemoteProvider`].
@@ -415,7 +465,6 @@ impl BaseHttpClient {
         env_var: &str,
     ) -> Result<Self, PinnerError> {
         let mut h = HeaderMap::new();
-        h.insert(USER_AGENT, HeaderValue::from_static("pinner"));
 
         // Precedence: explicit token > environment variable. Blank tokens (e.g. an
         // unset CI secret) count as no token.
@@ -442,7 +491,7 @@ impl BaseHttpClient {
         }
         let has_token = h.contains_key(AUTHORIZATION);
 
-        let reqwest_client = reqwest::Client::builder()
+        let reqwest_client = http_client_builder()
             .default_headers(h)
             .build()
             .map_err(|e| PinnerError::Api(format!("Failed to build reqwest client: {}", e)))?;
@@ -801,6 +850,8 @@ impl RemoteProvider for UnifiedProvider {
         tag: &str,
         key: &str,
     ) -> Result<DependencyRef, PinnerError> {
+        validate_url_component("dependency", &action.0)?;
+        validate_url_component("ref", tag)?;
         self.registry
             .get_provider(key, action)
             .get_commit_sha(action, tag, key)
@@ -812,6 +863,7 @@ impl RemoteProvider for UnifiedProvider {
         action: &DependencyName,
         key: &str,
     ) -> Result<String, PinnerError> {
+        validate_url_component("dependency", &action.0)?;
         self.registry
             .get_provider(key, action)
             .get_latest_release(action, key)
@@ -823,6 +875,7 @@ impl RemoteProvider for UnifiedProvider {
         action: &DependencyName,
         key: &str,
     ) -> Result<Vec<String>, PinnerError> {
+        validate_url_component("dependency", &action.0)?;
         self.registry
             .get_provider(key, action)
             .list_tags(action, key)
@@ -834,6 +887,7 @@ impl RemoteProvider for UnifiedProvider {
         action: &DependencyName,
         key: &str,
     ) -> Result<BranchName, PinnerError> {
+        validate_url_component("dependency", &action.0)?;
         self.registry
             .get_provider(key, action)
             .get_default_branch(action, key)
@@ -845,6 +899,59 @@ impl RemoteProvider for UnifiedProvider {
 mod tests {
     use super::*;
     use reqwest::{Response, StatusCode};
+
+    #[test]
+    fn test_validate_url_component() {
+        for ok in [
+            "actions/checkout",
+            "v4.1.0",
+            "release/1.0",
+            "group/sub/proj",
+            "a_b-c.d",
+        ] {
+            assert!(validate_url_component("ref", ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "v1/../../other/repo/commits/main",
+            "..",
+            "./x",
+            "v1?x=1",
+            "v1#frag",
+            "v1%2F..",
+            "v 1",
+            "v1\\x",
+            "v1\n",
+        ] {
+            assert!(validate_url_component("ref", bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_encode_path_segment() {
+        assert_eq!(encode_path_segment("group/proj"), "group%2Fproj");
+        assert_eq!(encode_path_segment("release/1.0"), "release%2F1.0");
+        assert_eq!(encode_path_segment("v1.2.3-rc_1~x"), "v1.2.3-rc_1~x");
+        assert_eq!(encode_path_segment("a b"), "a%20b");
+    }
+
+    #[tokio::test]
+    async fn test_unified_provider_rejects_traversal_refs() {
+        let provider = UnifiedProvider::new(UnifiedProviderConfig {
+            github_url: "http://127.0.0.1:9".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = provider
+            .get_commit_sha(
+                &DependencyName::from("actions/checkout"),
+                "v1/../../../evil/repo/commits/main",
+                "uses",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not allowed"), "{err}");
+    }
 
     #[test]
     fn test_unified_provider_config_default() {
@@ -1524,7 +1631,7 @@ mod tests {
                 "/rest/api/1.0/projects/PROJ/repos/repo/branches?filterText=v1",
             )
             .with_status(200)
-            .with_body(r#"{"values":[{"latestCommit":"branchsha"}]}"#)
+            .with_body(r#"{"values":[{"displayId":"v1","latestCommit":"branchsha"}]}"#)
             .create_async()
             .await;
 

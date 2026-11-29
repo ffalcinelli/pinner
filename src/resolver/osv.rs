@@ -126,10 +126,15 @@ impl OsvClient {
             Duration::from_secs(1)
         };
 
-        let client = reqwest::Client::builder()
-            .user_agent("pinner")
+        let client = crate::resolver::provider::http_client_builder()
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "Failed to configure the OSV HTTP client ({}); using defaults",
+                    e
+                );
+                reqwest::Client::new()
+            });
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
 
         Self {

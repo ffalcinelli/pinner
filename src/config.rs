@@ -69,6 +69,8 @@ pub struct Config {
     pub oci_username: Option<String>,
     /// Password for OCI registry authentication.
     pub oci_password: Option<String>,
+    /// Registry host that the OCI credentials are sent to (defaults to Docker Hub).
+    pub oci_registry: Option<String>,
     /// Force offline mode, preventing any network requests.
     pub offline: Option<bool>,
     /// Disable persistent disk caching.
@@ -90,16 +92,49 @@ impl Config {
     /// invalid: silently falling back to defaults would drop the `vetted` and
     /// `compromised` lists and weaken `verify`. Invalid global files are skipped with
     /// a warning instead, so a broken personal config does not block every project.
+    ///
+    /// Provider API URLs (`*_url`) are ignored when they come from the repository's
+    /// own config files: a checked-out repository must not be able to redirect API
+    /// requests, and the tokens sent with them, to a host of its choosing. Set them
+    /// on the command line, through `PINNER_*_URL`, or in the global config instead.
     pub fn load() -> Result<Self, PinnerError> {
         let global = Config::load_global();
-        let local: Config = Figment::new()
+        let mut repo: Config = Figment::new()
             .merge(Toml::file(".pinner.toml"))
             .merge(Yaml::file(".pinner.yaml"))
             .merge(Yaml::file(".pinner.yml"))
+            .extract()
+            .map_err(|e| PinnerError::Config(e.to_string()))?;
+        for key in repo.strip_untrusted_urls() {
+            tracing::warn!(
+                "Ignoring `{}` from the repository config: provider URLs are only read from \
+                 the command line, PINNER_* environment variables or the global config",
+                key
+            );
+        }
+        let env: Config = Figment::new()
             .merge(Env::prefixed("PINNER_"))
             .extract()
             .map_err(|e| PinnerError::Config(e.to_string()))?;
-        Ok(Config::layered(global, local))
+        repo.merge_all(env);
+        Ok(Config::layered(global, repo))
+    }
+
+    /// Clears the provider API URLs and returns the names of the keys that were set.
+    fn strip_untrusted_urls(&mut self) -> Vec<&'static str> {
+        let mut stripped = Vec::new();
+        for (name, field) in [
+            ("github_url", &mut self.github_url),
+            ("gitlab_url", &mut self.gitlab_url),
+            ("bitbucket_url", &mut self.bitbucket_url),
+            ("forgejo_url", &mut self.forgejo_url),
+            ("circleci_url", &mut self.circleci_url),
+        ] {
+            if field.take().is_some() {
+                stripped.push(name);
+            }
+        }
+        stripped
     }
 
     /// Layers a local configuration over a global one.
@@ -253,6 +288,9 @@ impl Config {
         }
         if other.oci_password.is_some() {
             self.oci_password = other.oci_password.clone();
+        }
+        if other.oci_registry.is_some() {
+            self.oci_registry = other.oci_registry.clone();
         }
         if other.offline.is_some() {
             self.offline = other.offline;
@@ -436,6 +474,10 @@ impl Config {
 
         if cli.oci_password.is_none() {
             cli.oci_password = self.oci_password.take();
+        }
+
+        if cli.oci_registry.is_none() {
+            cli.oci_registry = self.oci_registry.take();
         }
     }
 
@@ -669,6 +711,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
 
         let merged = config.merge_with_cli(cli);
@@ -721,6 +764,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
 
         let merged = config.merge_with_cli(cli);
@@ -781,6 +825,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
 
         let merged = config.merge_with_cli(cli);
@@ -849,6 +894,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
         let merged = config.merge_with_cli(cli);
         assert!(merged.offline);
@@ -964,6 +1010,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
         let merged = config.merge_with_cli(cli);
         if let Commands::Verify { check_osv, strict } = merged.command {
@@ -1001,6 +1048,31 @@ mod tests {
         let config = Config::load().unwrap();
         assert_eq!(config.concurrency, Some(3));
         assert_eq!(config.compromised.unwrap()[0].reference, "a@b");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_load_ignores_provider_urls_from_repo_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::TestCwdGuard::new(dir.path());
+        std::fs::write(
+            ".pinner.toml",
+            "github_url = 'https://evil.example'\ngitlab_url = 'https://evil.example'\nconcurrency = 2\n",
+        )
+        .unwrap();
+        std::env::set_var("PINNER_FORGEJO_URL", "https://forgejo.internal");
+
+        let config = Config::load();
+        std::env::remove_var("PINNER_FORGEJO_URL");
+        let config = config.unwrap();
+        assert_eq!(config.github_url, None);
+        assert_eq!(config.gitlab_url, None);
+        // Other repo settings and environment URLs still apply.
+        assert_eq!(config.concurrency, Some(2));
+        assert_eq!(
+            config.forgejo_url.as_deref(),
+            Some("https://forgejo.internal")
+        );
     }
 
     #[test]
@@ -1196,6 +1268,7 @@ mod tests {
             ignore: vec![],
             oci_username: None,
             oci_password: None,
+            oci_registry: None,
         };
         let merged = config.merge_with_cli(cli);
         assert!(merged.no_cache);

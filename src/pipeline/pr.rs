@@ -178,7 +178,9 @@ impl Pipeline {
         run_git(&["push", "origin", "--force-with-lease", "--", branch])?;
 
         // 10. API Request to open PR
-        let client = reqwest::Client::new();
+        let client = crate::resolver::provider::http_client_builder()
+            .build()
+            .map_err(|e| PinnerError::Api(format!("Failed to build HTTP client: {}", e)))?;
         let is_github = host.contains("github.com") || api_serves_host(&remote.github_url, &host);
         let is_gitlab = host.contains("gitlab.com") || api_serves_host(&remote.gitlab_url, &host);
 

@@ -104,6 +104,7 @@ pub async fn run_app(cli: Cli, config: pinner::config::Config) -> anyhow::Result
             offline: cli.offline,
         })?;
     let registry = OciRegistryProvider::new(cli.oci_username.clone(), cli.oci_password.clone())
+        .with_credential_registry(cli.oci_registry.clone())
         .with_offline(cli.offline);
 
     // Determine the workflows directory to process

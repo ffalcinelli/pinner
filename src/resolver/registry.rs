@@ -1,9 +1,7 @@
 use crate::core::is_oci_digest;
 use crate::error::PinnerError;
 use async_trait::async_trait;
-use reqwest::header::{
-    HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT, WWW_AUTHENTICATE,
-};
+use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
@@ -87,13 +85,15 @@ fn parse_bearer_challenge(header: &str) -> Option<HashMap<String, String>> {
 }
 
 fn build_client() -> ClientWithMiddleware {
-    let mut h = HeaderMap::new();
-    h.insert(USER_AGENT, HeaderValue::from_static("pinner"));
-
-    let reqwest_client = reqwest::Client::builder()
-        .default_headers(h)
+    let reqwest_client = crate::resolver::provider::http_client_builder()
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                "Failed to configure the registry HTTP client ({}); using defaults",
+                e
+            );
+            reqwest::Client::new()
+        });
 
     let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
     ClientBuilder::new(reqwest_client)
@@ -109,7 +109,34 @@ pub struct OciRegistryProvider {
     base_url_template: String,
     username: Option<String>,
     password: Option<String>,
+    /// Registry host the explicit `username`/`password` belong to.
+    credential_registry: String,
     offline: bool,
+}
+
+/// Normalizes a registry host as written by a user (`https://ghcr.io/`, `docker.io`)
+/// to the host form produced by [`parse_image_ref`].
+fn normalize_registry_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(host);
+    let host = host.split('/').next().unwrap_or(host).to_ascii_lowercase();
+    match host.as_str() {
+        "docker.io" | "index.docker.io" => DOCKER_HUB.to_string(),
+        _ => host,
+    }
+}
+
+/// Returns true when a token realm URL may receive credentials: it must use
+/// `https`, except for loopback hosts (local registries and tests).
+fn is_trusted_realm(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
 }
 
 impl Default for OciRegistryProvider {
@@ -126,8 +153,20 @@ impl OciRegistryProvider {
             base_url_template: "https://{registry}/v2/{repository}/manifests/{tag}".to_string(),
             username,
             password,
+            credential_registry: DOCKER_HUB.to_string(),
             offline: false,
         }
+    }
+
+    /// Sets the registry host the explicit credentials are sent to.
+    ///
+    /// Explicit credentials are never sent to any other registry, so an image
+    /// reference added to a workflow cannot harvest them. `None` keeps Docker Hub.
+    pub fn with_credential_registry(mut self, registry: Option<String>) -> Self {
+        if let Some(r) = registry.filter(|r| !r.trim().is_empty()) {
+            self.credential_registry = normalize_registry_host(&r);
+        }
+        self
     }
 
     /// Set offline mode.
@@ -180,6 +219,12 @@ impl OciRegistryProvider {
         let url = reqwest::Url::parse_with_params(&challenge["realm"], &query).map_err(|e| {
             PinnerError::Api(format!("Invalid auth realm from {}: {}", registry, e))
         })?;
+        if !is_trusted_realm(&url) {
+            return Err(PinnerError::Api(format!(
+                "Refusing insecure auth realm '{}' from {}: realms must use https",
+                url, registry
+            )));
+        }
         self.request_token(url.as_str(), registry).await
     }
 
@@ -222,7 +267,9 @@ impl OciRegistryProvider {
 
     fn get_credentials(&self, registry: &str) -> (Option<String>, Option<String>) {
         if let (Some(u), Some(p)) = (&self.username, &self.password) {
-            return (Some(u.clone()), Some(p.clone()));
+            if registry == self.credential_registry {
+                return (Some(u.clone()), Some(p.clone()));
+            }
         }
 
         let lookup_registry = if registry == DOCKER_HUB || registry == "docker.io" {
@@ -569,7 +616,8 @@ mod tests {
             .create_async()
             .await;
 
-        let mut provider = OciRegistryProvider::new(Some("user".into()), Some("pass".into()));
+        let mut provider = OciRegistryProvider::new(Some("user".into()), Some("pass".into()))
+            .with_credential_registry(Some("http://localhost/".into()));
         provider.base_url_template =
             format!("{}{}", server.url(), "/v2/{repository}/manifests/{tag}");
 
@@ -577,6 +625,71 @@ mod tests {
             .resolve_digest("localhost/repo", "latest")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_oci_credentials_not_sent_to_other_registries() {
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("HEAD", "/v2/repo/manifests/latest")
+            .match_header("Authorization", mockito::Matcher::Missing)
+            .with_status(200)
+            .with_header("Docker-Content-Digest", DIGEST)
+            .create_async()
+            .await;
+
+        // Credentials belong to ghcr.io; an image on another host must not get them.
+        let mut provider = OciRegistryProvider::new(Some("user".into()), Some("pass".into()))
+            .with_credential_registry(Some("ghcr.io".into()));
+        provider.base_url_template =
+            format!("{}{}", server.url(), "/v2/{repository}/manifests/{tag}");
+
+        let res = provider
+            .resolve_digest("evil.example/repo", "latest")
+            .await
+            .unwrap();
+        assert_eq!(res, DIGEST);
+    }
+
+    #[test]
+    fn test_normalize_registry_host() {
+        assert_eq!(normalize_registry_host("docker.io"), DOCKER_HUB);
+        assert_eq!(
+            normalize_registry_host("https://index.docker.io/v1/"),
+            DOCKER_HUB
+        );
+        assert_eq!(normalize_registry_host(" https://GHCR.io/ "), "ghcr.io");
+        assert_eq!(normalize_registry_host("localhost:5000"), "localhost:5000");
+    }
+
+    #[test]
+    fn test_is_trusted_realm() {
+        let ok = |u: &str| is_trusted_realm(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://auth.example/token"));
+        assert!(ok("http://127.0.0.1:1234/token"));
+        assert!(ok("http://localhost/token"));
+        assert!(!ok("http://auth.example/token"));
+        assert!(!ok("ftp://auth.example/token"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_digest_rejects_insecure_realm() {
+        let mut server = Server::new_async().await;
+        let _unauth = server
+            .mock("HEAD", "/v2/org/repo/manifests/v1")
+            .with_status(401)
+            .with_header(
+                "WWW-Authenticate",
+                r#"Bearer realm="http://evil.example/token",service="x""#,
+            )
+            .create_async()
+            .await;
+
+        let err = provider_for(&server)
+            .resolve_digest("ghcr.io/org/repo", "v1")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("insecure auth realm"), "{err}");
     }
 
     #[tokio::test]

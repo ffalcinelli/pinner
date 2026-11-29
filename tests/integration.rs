@@ -482,6 +482,7 @@ async fn test_offline_and_check_osv_conflict() {
         ignore: vec![],
         oci_username: None,
         oci_password: None,
+        oci_registry: None,
     };
 
     let provider = UnifiedProvider::new(UnifiedProviderConfig::default()).unwrap();
@@ -525,6 +526,7 @@ async fn test_offline_and_scan_conflict() {
         ignore: vec![],
         oci_username: None,
         oci_password: None,
+        oci_registry: None,
     };
 
     let provider = UnifiedProvider::new(UnifiedProviderConfig::default()).unwrap();

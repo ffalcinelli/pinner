@@ -70,6 +70,8 @@ jobs:
           bin: pinner
           target: ${{ matrix.target }}
           archive: ${{ matrix.asset_name }}
+          # Publishes <asset_name>.sha256, which install.sh / install.ps1 verify.
+          checksum: sha256
           token: ${{ secrets.GITHUB_TOKEN }}
 
   publish-crates-io:

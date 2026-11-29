@@ -45,6 +45,8 @@ struct BitbucketCloudInnerTarget {
 
 #[derive(Deserialize)]
 struct BitbucketDCRefResponse {
+    #[serde(rename = "displayId", default)]
+    display_id: String,
     #[serde(rename = "latestCommit")]
     latest_commit: String,
 }
@@ -138,14 +140,18 @@ impl RemoteProvider for ReqwestBitbucketProvider {
                     action
                 )));
             };
-            let branch_url = format!(
-                "{}/rest/api/1.0/projects/{}/repos/{}/branches?filterText={}",
-                self.base.base_url, project, repo, tag
-            );
+            let branch_url = reqwest::Url::parse_with_params(
+                &format!(
+                    "{}/rest/api/1.0/projects/{}/repos/{}/branches",
+                    self.base.base_url, project, repo
+                ),
+                &[("filterText", tag)],
+            )
+            .map_err(|e| PinnerError::Api(format!("Invalid Bitbucket URL: {}", e)))?;
             let resp = self
                 .base
                 .client
-                .get(&branch_url)
+                .get(branch_url)
                 .send()
                 .await
                 .map_err(|e| PinnerError::Api(e.to_string()))?;
@@ -161,7 +167,9 @@ impl RemoteProvider for ReqwestBitbucketProvider {
                     .json()
                     .await
                     .map_err(|e| PinnerError::Api(e.to_string()))?;
-                if let Some(val) = res.values.first() {
+                // `filterText` is a substring match (`main` also matches
+                // `maintenance`), so only an exact name counts.
+                if let Some(val) = res.values.iter().find(|v| v.display_id == tag) {
                     return Ok(DependencyRef::from(val.latest_commit.clone()));
                 }
             }
@@ -219,6 +227,7 @@ impl RemoteProvider for ReqwestBitbucketProvider {
         }
         #[derive(Deserialize)]
         struct BitbucketDCTag {
+            #[serde(rename = "displayId")]
             display_id: String,
         }
 
@@ -404,7 +413,9 @@ mod tests {
                 "/rest/api/1.0/projects/P/repos/R/branches?filterText=v1",
             )
             .with_status(200)
-            .with_body(r#"{"values":[{"displayId":"v1","latestCommit":"dcbranchsha"}]}"#)
+            .with_body(
+                r#"{"values":[{"displayId":"v1-rc","latestCommit":"wrong"},{"displayId":"v1","latestCommit":"dcbranchsha"}]}"#,
+            )
             .create_async()
             .await;
 
@@ -451,7 +462,7 @@ mod tests {
         let _m = server
             .mock("GET", "/rest/api/1.0/projects/P/repos/R/tags")
             .with_status(200)
-            .with_body(r#"{"values":[{"display_id":"v1"},{"display_id":"v2"}]}"#)
+            .with_body(r#"{"values":[{"displayId":"v1"},{"displayId":"v2"}]}"#)
             .create_async()
             .await;
 

@@ -1,6 +1,6 @@
 use crate::core::{BranchName, DependencyName, DependencyRef};
 use crate::error::PinnerError;
-use crate::resolver::provider::{BaseHttpClient, RemoteProvider};
+use crate::resolver::provider::{encode_path_segment, BaseHttpClient, RemoteProvider};
 use async_trait::async_trait;
 use serde::Deserialize;
 
@@ -24,10 +24,12 @@ impl RemoteProvider for ReqwestGitLabProvider {
         tag: &str,
         _key: &str,
     ) -> Result<DependencyRef, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
+        let project_id = encode_path_segment(&action.0);
         let url = format!(
             "{}/api/v4/projects/{}/repository/commits/{}",
-            self.base.base_url, project_id, tag
+            self.base.base_url,
+            project_id,
+            encode_path_segment(tag)
         );
         let resp = self
             .base
@@ -57,7 +59,7 @@ impl RemoteProvider for ReqwestGitLabProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<String, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
+        let project_id = encode_path_segment(&action.0);
         let url = format!(
             "{}/api/v4/projects/{}/releases",
             self.base.base_url, project_id
@@ -93,7 +95,7 @@ impl RemoteProvider for ReqwestGitLabProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<Vec<String>, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
+        let project_id = encode_path_segment(&action.0);
         let url = format!(
             "{}/api/v4/projects/{}/repository/tags",
             self.base.base_url, project_id
@@ -126,7 +128,7 @@ impl RemoteProvider for ReqwestGitLabProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<BranchName, PinnerError> {
-        let project_id = action.0.replace('/', "%2F");
+        let project_id = encode_path_segment(&action.0);
         let url = format!("{}/api/v4/projects/{}", self.base.base_url, project_id);
         let resp = self
             .base
