@@ -11,6 +11,6 @@ pub use dependency::{
     BranchName, CiProvider, DependencyName, DependencyRef,
 };
 pub use update::{
-    CompromisedDependency, JsonOutput, NonVettedDependency, UnpinnedDependency, UnsignedDependency,
-    UpdateResult, UpdateTask, VerificationResult, VulnerableDependency,
+    is_image_key, CompromisedDependency, NonVettedDependency, UnpinnedDependency,
+    UnsignedDependency, UpdateResult, UpdateTask, VerificationResult, VulnerableDependency,
 };

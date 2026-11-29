@@ -32,10 +32,7 @@ impl Pipeline {
                 .current_tag
                 .clone()
                 .unwrap_or_else(|| "latest".to_string());
-            let is_container = task.action.is_docker()
-                || task.key == "image"
-                || task.key == "bundle"
-                || task.key == "container";
+            let is_container = task.is_image();
 
             let (component_type, purl) = if is_container {
                 (

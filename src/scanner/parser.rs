@@ -626,8 +626,7 @@ fn create_task(
 
     // `name:tag@digest` image references: split the inline tag off the name so the
     // image resolves correctly, and keep it so updates can preserve the layout.
-    let is_image_ref =
-        matches!(key.as_str(), "image" | "container") || action_part.starts_with("docker://");
+    let is_image_ref = crate::core::is_image_key(&key) || action_part.starts_with("docker://");
     let (action_part, image_tag) = match tag {
         Some(t) if is_image_ref && is_hash_ref(t) => split_image_tag(action_part),
         _ => (action_part, None),

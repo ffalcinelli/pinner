@@ -165,7 +165,7 @@ impl Resolver {
             return resolve_orb_pin(task, remote.as_ref()).await;
         }
 
-        if is_image(task) {
+        if task.is_image() {
             // An image without a tag is pulled as `latest`, so pin exactly that.
             let tag = task.current_tag.as_deref().unwrap_or("latest");
             if is_hash_ref(tag) {
@@ -202,7 +202,7 @@ impl Resolver {
             return Ok(None);
         }
 
-        if is_image(task) {
+        if task.is_image() {
             return resolve_image_tag(task, registry.as_ref()).await;
         }
 
@@ -235,7 +235,7 @@ impl Resolver {
             return Ok(Some((DependencyRef::Version(tag.clone()), Some(tag))));
         }
 
-        if is_image(task) {
+        if task.is_image() {
             return resolve_image_tag(task, self.registry.as_ref()).await;
         }
 
@@ -251,11 +251,6 @@ impl Resolver {
             None => Ok(None),
         }
     }
-}
-
-/// Returns true if the task refers to a container image rather than a repository.
-fn is_image(task: &UpdateTask) -> bool {
-    task.action.is_docker() || task.key == "image" || task.key == "container"
 }
 
 /// Re-resolves the digest for the tag an image tracks.
@@ -850,6 +845,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No published version"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_resolve_pin_tekton_bundle_uses_registry() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let expected = digest.clone();
+        let mut registry = MockRegistryProvider::new();
+        registry
+            .expect_resolve_digest()
+            .withf(|image, tag| image == "gcr.io/tekton-releases/catalog/git-clone" && tag == "0.9")
+            .returning(move |_, _| Ok(expected.clone()));
+        let mut task = orb_task("0.9");
+        task.key = "bundle".to_string();
+        task.action = "gcr.io/tekton-releases/catalog/git-clone".into();
+
+        // The remote mock has no expectations: a bundle is never looked up as a repo.
+        let res = Resolver::resolve_pin(
+            &task,
+            Arc::new(MockRemoteProvider::new()),
+            Arc::new(registry),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, Some((DependencyRef::from(digest), Some("0.9".into()))));
     }
 
     #[tokio::test]

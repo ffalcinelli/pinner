@@ -147,6 +147,9 @@ pub struct CachedProvider<T: RemoteProvider> {
     sha_cache: Cache<(DependencyName, String, String), DependencyRef>,
     release_cache: Cache<(DependencyName, String), String>,
     branch_cache: Cache<(DependencyName, String), BranchName>,
+    /// Tag lists, kept in memory only (a fresh list per run) and shared by
+    /// concurrent lookups, e.g. `checkout@v3` and `checkout@v4` upgraded together.
+    tags_cache: Cache<(DependencyName, String), Arc<Vec<String>>>,
     disk_cache_path: Option<PathBuf>,
     namespace: String,
     offline: bool,
@@ -175,6 +178,10 @@ impl<T: RemoteProvider> CachedProvider<T> {
                 .build(),
             branch_cache: Cache::builder()
                 .max_capacity(500)
+                .time_to_live(memory_ttl)
+                .build(),
+            tags_cache: Cache::builder()
+                .max_capacity(200)
                 .time_to_live(memory_ttl)
                 .build(),
             disk_cache_path,
@@ -337,8 +344,16 @@ impl<T: RemoteProvider> RemoteProvider for CachedProvider<T> {
                 action
             )));
         }
-        // We don't cache tags list on disk to avoid stale version lists
-        self.inner.list_tags(action, key).await
+        // Tag lists are not cached on disk, to avoid stale version lists.
+        let mem_key = (action.clone(), key.to_string());
+        let tags = self
+            .tags_cache
+            .try_get_with(mem_key, async {
+                self.inner.list_tags(action, key).await.map(Arc::new)
+            })
+            .await
+            .map_err(|e| e.duplicate())?;
+        Ok(tags.as_ref().clone())
     }
 
     async fn get_default_branch(
@@ -889,11 +904,13 @@ impl ProviderRegistry {
     /// Short `uses: owner/repo` references in Forgejo/Gitea workflows go to GitHub:
     /// their runners resolve them against GitHub or a faithful mirror of it, so the
     /// SHAs match, whereas `codeberg.org/owner/repo` is usually a different repository.
+    ///
+    /// Returns an error only if no provider is registered.
     pub fn route(
         &self,
         key: &str,
         action: &DependencyName,
-    ) -> (Arc<dyn RemoteProvider>, &ProviderTypeInfo, DependencyName) {
+    ) -> Result<(Arc<dyn RemoteProvider>, &ProviderTypeInfo, DependencyName), PinnerError> {
         let action_str = action.0.as_str();
         let without_scheme = action_str
             .strip_prefix("https://")
@@ -906,7 +923,7 @@ impl ProviderRegistry {
                     .strip_prefix(domain.as_str())
                     .and_then(|r| r.strip_prefix('/'))
                 {
-                    return (provider.clone(), info, DependencyName::from(rest));
+                    return Ok((provider.clone(), info, DependencyName::from(rest)));
                 }
             }
         }
@@ -915,24 +932,19 @@ impl ProviderRegistry {
             .providers
             .iter()
             .find(|(_, info)| info.keys.iter().any(|k| k == key))
-            .unwrap_or(&self.providers[0]);
-        (provider.clone(), info, action.clone())
+            .or_else(|| self.providers.first())
+            .ok_or_else(|| PinnerError::Config("No remote providers are registered".into()))?;
+        Ok((provider.clone(), info, action.clone()))
     }
 
     /// Returns the provider [`Self::route`] selects.
-    pub fn get_provider(&self, key: &str, action: &DependencyName) -> Arc<dyn RemoteProvider> {
-        self.route(key, action).0
+    pub fn get_provider(
+        &self,
+        key: &str,
+        action: &DependencyName,
+    ) -> Result<Arc<dyn RemoteProvider>, PinnerError> {
+        Ok(self.route(key, action)?.0)
     }
-}
-
-/// Supported provider types.
-#[derive(Clone)]
-pub enum ProviderType {
-    GitHub(Arc<CachedProvider<ReqwestGithubProvider>>),
-    Bitbucket(Arc<CachedProvider<ReqwestBitbucketProvider>>),
-    GitLab(Arc<CachedProvider<ReqwestGitLabProvider>>),
-    Forgejo(Arc<CachedProvider<ReqwestForgejoProvider>>),
-    CircleCi(Arc<CachedProvider<ReqwestCircleCiProvider>>),
 }
 
 /// Configuration for the UnifiedProvider.
@@ -997,7 +1009,7 @@ impl RemoteProvider for UnifiedProvider {
     ) -> Result<DependencyRef, PinnerError> {
         validate_url_component("dependency", &action.0)?;
         validate_url_component("ref", tag)?;
-        let (provider, _, action) = self.registry.route(key, action);
+        let (provider, _, action) = self.registry.route(key, action)?;
         provider.get_commit_sha(&action, tag, key).await
     }
 
@@ -1007,7 +1019,7 @@ impl RemoteProvider for UnifiedProvider {
         key: &str,
     ) -> Result<String, PinnerError> {
         validate_url_component("dependency", &action.0)?;
-        let (provider, _, action) = self.registry.route(key, action);
+        let (provider, _, action) = self.registry.route(key, action)?;
         provider.get_latest_release(&action, key).await
     }
 
@@ -1017,7 +1029,7 @@ impl RemoteProvider for UnifiedProvider {
         key: &str,
     ) -> Result<Vec<String>, PinnerError> {
         validate_url_component("dependency", &action.0)?;
-        let (provider, _, action) = self.registry.route(key, action);
+        let (provider, _, action) = self.registry.route(key, action)?;
         provider.list_tags(&action, key).await
     }
 
@@ -1027,7 +1039,7 @@ impl RemoteProvider for UnifiedProvider {
         key: &str,
     ) -> Result<BranchName, PinnerError> {
         validate_url_component("dependency", &action.0)?;
-        let (provider, _, action) = self.registry.route(key, action);
+        let (provider, _, action) = self.registry.route(key, action)?;
         provider.get_default_branch(&action, key).await
     }
 }
@@ -1036,6 +1048,41 @@ impl RemoteProvider for UnifiedProvider {
 mod tests {
     use super::*;
     use reqwest::{Response, StatusCode};
+
+    #[tokio::test]
+    async fn test_cached_list_tags_is_shared_and_keeps_fatal_errors() {
+        let mut inner = MockRemoteProvider::new();
+        inner
+            .expect_list_tags()
+            .times(1)
+            .returning(|_, _| Ok(vec!["v1".to_string(), "v2".to_string()]));
+        let cached = CachedProvider::new(inner, None, false, Duration::from_secs(60));
+        let action = DependencyName::from("o/r");
+        let (a, b) = tokio::join!(
+            cached.list_tags(&action, "uses"),
+            cached.list_tags(&action, "uses")
+        );
+        assert_eq!(a.unwrap(), vec!["v1", "v2"]);
+        assert_eq!(b.unwrap(), vec!["v1", "v2"]);
+
+        let mut inner = MockRemoteProvider::new();
+        inner
+            .expect_list_tags()
+            .returning(|_, _| Err(PinnerError::RateLimit("slow down".into())));
+        let cached = CachedProvider::new(inner, None, false, Duration::from_secs(60));
+        let err = cached.list_tags(&action, "uses").await.unwrap_err();
+        assert!(matches!(err, PinnerError::RateLimit(_)) && err.is_fatal());
+    }
+
+    #[test]
+    fn test_empty_registry_routes_to_an_error() {
+        let registry = ProviderRegistry {
+            providers: Vec::new(),
+        };
+        assert!(registry
+            .get_provider("uses", &DependencyName::from("o/r"))
+            .is_err());
+    }
 
     #[test]
     fn test_validate_url_component() {
@@ -1909,7 +1956,7 @@ mod tests {
     fn test_provider_registry_routing() {
         let registry = ProviderRegistry::new(UnifiedProviderConfig::default()).unwrap();
         let route = |key: &str, name: &str| {
-            let (_, info, action) = registry.route(key, &DependencyName::from(name));
+            let (_, info, action) = registry.route(key, &DependencyName::from(name)).unwrap();
             (info.variant.clone(), action.0)
         };
 

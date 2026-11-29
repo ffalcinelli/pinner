@@ -49,7 +49,19 @@ pub(crate) static VERSION_COMMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("Failed to compile VERSION_COMMENT_REGEX")
 });
 
+/// Returns true if dependencies under `key` are container images (or other OCI
+/// artifacts, like Tekton bundles) resolved through a registry, not a repository.
+pub fn is_image_key(key: &str) -> bool {
+    matches!(key, "image" | "container" | "bundle")
+}
+
 impl UpdateTask {
+    /// Returns true if this task refers to a container image or OCI artifact
+    /// rather than a source repository.
+    pub fn is_image(&self) -> bool {
+        self.action.is_docker() || is_image_key(&self.key)
+    }
+
     /// Returns the logical tag of this dependency.
     /// If the current tag is a commit SHA or a Docker digest, it attempts to
     /// extract the tag from a trailing version comment (e.g., `# v1.2.3`).
@@ -98,13 +110,6 @@ pub struct UpdateResult {
     pub new_sha: DependencyRef,
     /// The new tag (used as a comment for readability).
     pub new_tag: Option<String>,
-}
-
-/// Machine-readable summary of updates.
-#[derive(Serialize)]
-pub struct JsonOutput {
-    /// List of all successful updates.
-    pub updates: Vec<UpdateResult>,
 }
 
 /// Details of a dependency that is not yet pinned to an immutable reference.

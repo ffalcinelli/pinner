@@ -226,7 +226,7 @@ impl OciRegistryProvider {
 
     async fn request_token(&self, url: &str, registry: &str) -> Result<String, PinnerError> {
         let mut rb = self.client.get(url);
-        if let (Some(u), Some(p)) = self.get_credentials(registry) {
+        if let (Some(u), Some(p)) = self.get_credentials(registry).await {
             rb = rb.basic_auth(u, Some(p));
         }
 
@@ -261,44 +261,19 @@ impl OciRegistryProvider {
         })
     }
 
-    fn get_credentials(&self, registry: &str) -> (Option<String>, Option<String>) {
+    /// Returns the credentials to send to `registry`: the explicit ones when it is
+    /// the configured credential registry, otherwise any from the Docker credential
+    /// helper. The helper is an external process, so it runs on the blocking pool.
+    async fn get_credentials(&self, registry: &str) -> (Option<String>, Option<String>) {
         if let (Some(u), Some(p)) = (&self.username, &self.password) {
             if registry == self.credential_registry {
                 return (Some(u.clone()), Some(p.clone()));
             }
         }
-
-        let lookup_registry = if registry == DOCKER_HUB || registry == "docker.io" {
-            "https://index.docker.io/v1/"
-        } else {
-            registry
-        };
-
-        // Try to get from docker config
-        #[cfg(not(test))]
-        {
-            use docker_credential::{get_credential, DockerCredential};
-            match get_credential(lookup_registry) {
-                Ok(DockerCredential::UsernamePassword(username, password)) => {
-                    (Some(username), Some(password))
-                }
-                _ => {
-                    if lookup_registry != registry {
-                        if let Ok(DockerCredential::UsernamePassword(username, password)) =
-                            get_credential(registry)
-                        {
-                            return (Some(username), Some(password));
-                        }
-                    }
-                    (None, None)
-                }
-            }
-        }
-        #[cfg(test)]
-        {
-            let _ = (registry, lookup_registry);
-            (None, None)
-        }
+        let registry = registry.to_string();
+        tokio::task::spawn_blocking(move || docker_helper_credentials(&registry))
+            .await
+            .unwrap_or((None, None))
     }
 
     async fn send_manifest_request(
@@ -341,7 +316,7 @@ impl OciRegistryProvider {
         let token = self.get_token(registry, repository).await?;
         let authorization = if !token.is_empty() {
             Some(format!("Bearer {}", token))
-        } else if let (Some(u), Some(p)) = self.get_credentials(registry) {
+        } else if let (Some(u), Some(p)) = self.get_credentials(registry).await {
             Some(format!("Basic {}", b64_encode(&format!("{}:{}", u, p))))
         } else {
             None
@@ -423,6 +398,40 @@ impl OciRegistryProvider {
                 resp.status()
             )))
         }
+    }
+}
+
+/// Looks `registry` up in the Docker credential store (`docker-credential-*`).
+fn docker_helper_credentials(registry: &str) -> (Option<String>, Option<String>) {
+    let lookup_registry = if registry == DOCKER_HUB || registry == "docker.io" {
+        "https://index.docker.io/v1/"
+    } else {
+        registry
+    };
+
+    #[cfg(not(test))]
+    {
+        use docker_credential::{get_credential, DockerCredential};
+        match get_credential(lookup_registry) {
+            Ok(DockerCredential::UsernamePassword(username, password)) => {
+                (Some(username), Some(password))
+            }
+            _ => {
+                if lookup_registry != registry {
+                    if let Ok(DockerCredential::UsernamePassword(username, password)) =
+                        get_credential(registry)
+                    {
+                        return (Some(username), Some(password));
+                    }
+                }
+                (None, None)
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = lookup_registry;
+        (None, None)
     }
 }
 

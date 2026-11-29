@@ -20,8 +20,6 @@ pub use azure::ReqwestAzureProvider;
 pub use bitbucket::ReqwestBitbucketProvider;
 pub use circleci::ReqwestCircleCiProvider;
 pub use osv::{assess_osv_response, OsvAdvisory, OsvAssessment, OsvClient, OsvVerdict};
-pub use provider::{
-    CachedProvider, ProviderType, RemoteProvider, UnifiedProvider, UnifiedProviderConfig,
-};
+pub use provider::{CachedProvider, RemoteProvider, UnifiedProvider, UnifiedProviderConfig};
 pub use registry::{OciRegistryProvider, RegistryProvider};
 pub use unified::Resolver;

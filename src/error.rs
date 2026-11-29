@@ -79,6 +79,34 @@ impl PinnerError {
         }
     }
 
+    /// Returns an owned copy of this error with the same message and fatality, for
+    /// errors shared between callers (e.g. through a deduplicating cache).
+    ///
+    /// Wrapped library errors cannot be cloned, so `Io` keeps its kind and message,
+    /// `Ignore` becomes `Parse` (both fatal) and `Http`/`Middleware` become `Api`
+    /// (all non-fatal).
+    pub fn duplicate(&self) -> PinnerError {
+        use PinnerError::*;
+        match self {
+            Io(e) => Io(std::io::Error::new(e.kind(), e.to_string())),
+            Api(m) => Api(m.clone()),
+            Parse(m) => Parse(m.clone()),
+            PathNotFound(m) => PathNotFound(m.clone()),
+            VerificationFailed(m) => VerificationFailed(m.clone()),
+            Ignore(e) => Parse(e.to_string()),
+            Config(m) => Config(m.clone()),
+            RateLimit(m) => RateLimit(m.clone()),
+            Authentication(m) => Authentication(m.clone()),
+            Unsupported(m) => Unsupported(m.clone()),
+            Registry(m) => Registry(m.clone()),
+            Http(e) => Api(e.to_string()),
+            Middleware(e) => Api(e.to_string()),
+            Offline(m) => Offline(m.clone()),
+            Prompt(m) => Prompt(m.clone()),
+            Git(m) => Git(m.clone()),
+        }
+    }
+
     /// Returns true if the error should stop the entire process (e.g., rate limits).
     ///
     /// Some errors (like a 404 for a single repository) are considered non-fatal
@@ -178,6 +206,23 @@ mod tests {
         assert!(PinnerError::RateLimit("".into()).hint().is_none());
         assert!(PinnerError::VerificationFailed("".into()).hint().is_none());
         assert!(PinnerError::Api("".into()).hint().is_none());
+    }
+
+    #[test]
+    fn test_duplicate_keeps_message_and_fatality() {
+        let errors = [
+            PinnerError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+            PinnerError::Api("a".into()),
+            PinnerError::RateLimit("r".into()),
+            PinnerError::Authentication("t".into()),
+            PinnerError::Offline("o".into()),
+            PinnerError::Git("g".into()),
+        ];
+        for e in errors {
+            let d = e.duplicate();
+            assert_eq!(d.to_string(), e.to_string());
+            assert_eq!(d.is_fatal(), e.is_fatal());
+        }
     }
 
     #[tokio::test]
