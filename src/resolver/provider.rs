@@ -99,6 +99,19 @@ mod tests {
         assert!(matches!(err, PinnerError::RateLimit(_)) && err.is_fatal());
     }
 
+    #[tokio::test]
+    async fn test_cached_list_tags_is_not_shared_with_zero_ttl() {
+        let mut inner = MockRemoteProvider::new();
+        inner
+            .expect_list_tags()
+            .times(2)
+            .returning(|_, _| Ok(vec!["v1".to_string()]));
+        let cached = CachedProvider::new(inner, None, false, Duration::ZERO);
+        let action = DependencyName::from("o/r");
+        assert_eq!(cached.list_tags(&action, "uses").await.unwrap(), vec!["v1"]);
+        assert_eq!(cached.list_tags(&action, "uses").await.unwrap(), vec!["v1"]);
+    }
+
     #[test]
     fn test_routing_honors_configured_self_hosted_hosts() {
         let registry = ProviderRegistry::new(UnifiedProviderConfig {

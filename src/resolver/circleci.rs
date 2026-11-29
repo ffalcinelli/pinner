@@ -43,6 +43,62 @@ impl ReqwestCircleCiProvider {
 
         Ok(Self { client, base_url })
     }
+
+    /// Queries the newest `count` published versions of the orb `action`.
+    async fn orb_versions(
+        &self,
+        action: &DependencyName,
+        count: u32,
+    ) -> Result<OrbVersionsReply, PinnerError> {
+        let query = format!(
+            "query GetOrbVersions($name: String!) {{ orb(name: $name) {{ versions(count: {}) {{ version }} }} }}",
+            count
+        );
+        let body = serde_json::to_vec(&GraphQLRequest {
+            query,
+            variables: serde_json::json!({ "name": action.0 }),
+        })
+        .map_err(|e| PinnerError::Api(e.to_string()))?;
+
+        let resp = self
+            .client
+            .post(&self.base_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| PinnerError::Api(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(circleci_error(resp.status(), action));
+        }
+
+        let res: GraphQLResponse<OrbData> = resp
+            .json()
+            .await
+            .map_err(|e| PinnerError::Api(e.to_string()))?;
+        if let Some(orb) = res.data.as_ref().and_then(|d| d.orb.as_ref()) {
+            return Ok(OrbVersionsReply::Found(
+                orb.versions.iter().map(|v| v.version.clone()).collect(),
+            ));
+        }
+        match res.errors.filter(|e| !e.is_empty()) {
+            Some(errors) if res.data.is_none() => Ok(OrbVersionsReply::Rejected(
+                errors
+                    .into_iter()
+                    .map(|e| e.message)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )),
+            _ => Ok(OrbVersionsReply::NotFound),
+        }
+    }
+}
+
+fn rejected(action: &DependencyName, msg: &str) -> PinnerError {
+    PinnerError::Api(format!(
+        "CircleCI rejected the orb query for {}: {}",
+        action, msg
+    ))
 }
 
 #[derive(Serialize)]
@@ -54,13 +110,11 @@ struct GraphQLRequest {
 #[derive(Deserialize)]
 struct GraphQLResponse<T> {
     data: Option<T>,
-    #[allow(dead_code)]
     errors: Option<Vec<GraphQLError>>,
 }
 
 #[derive(Deserialize)]
 struct GraphQLError {
-    #[allow(dead_code)]
     message: String,
 }
 
@@ -77,6 +131,22 @@ struct OrbVersions {
 #[derive(Deserialize)]
 struct OrbVersion {
     version: String,
+}
+
+/// How many versions `list_tags` asks for. CircleCI returns the newest first, so
+/// a small window misses old majors (`circleci/node@4`) of busy orbs.
+const VERSION_WINDOW: u32 = 1000;
+/// Window used if the API rejects [`VERSION_WINDOW`].
+const FALLBACK_VERSION_WINDOW: u32 = 100;
+
+/// The outcome of one `versions(count:)` query.
+enum OrbVersionsReply {
+    /// The orb exists; its versions, newest first.
+    Found(Vec<String>),
+    /// The API answered without the orb.
+    NotFound,
+    /// The API refused the query (GraphQL errors and no data).
+    Rejected(String),
 }
 
 /// Maps a failed CircleCI response to an error; rate limits stop the run like
@@ -110,47 +180,15 @@ impl RemoteProvider for ReqwestCircleCiProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<String, PinnerError> {
-        let query = r#"
-            query GetOrb($name: String!) {
-                orb(name: $name) {
-                    versions(count: 1) {
-                        version
-                    }
-                }
+        match self.orb_versions(action, 1).await? {
+            OrbVersionsReply::Found(versions) => versions
+                .into_iter()
+                .next()
+                .ok_or_else(|| PinnerError::Api(format!("Orb has no versions: {}", action))),
+            OrbVersionsReply::NotFound => {
+                Err(PinnerError::Api(format!("Orb not found: {}", action)))
             }
-        "#;
-
-        let variables = serde_json::json!({ "name": action.0 });
-        let body = serde_json::to_vec(&GraphQLRequest {
-            query: query.to_string(),
-            variables,
-        })
-        .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        let resp = self
-            .client
-            .post(&self.base_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            let res: GraphQLResponse<OrbData> = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            if let Some(data) = res.data {
-                if let Some(orb) = data.orb {
-                    if let Some(v) = orb.versions.first() {
-                        return Ok(v.version.clone());
-                    }
-                }
-            }
-            Err(PinnerError::Api(format!("Orb not found: {}", action)))
-        } else {
-            Err(circleci_error(resp.status(), action))
+            OrbVersionsReply::Rejected(msg) => Err(rejected(action, &msg)),
         }
     }
 
@@ -159,46 +197,25 @@ impl RemoteProvider for ReqwestCircleCiProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<Vec<String>, PinnerError> {
-        let query = r#"
-            query GetOrbVersions($name: String!) {
-                orb(name: $name) {
-                    versions(count: 100) {
-                        version
-                    }
+        let mut last_rejection = String::new();
+        for count in [VERSION_WINDOW, FALLBACK_VERSION_WINDOW] {
+            match self.orb_versions(action, count).await? {
+                OrbVersionsReply::Found(versions) => return Ok(versions),
+                OrbVersionsReply::NotFound => {
+                    return Err(PinnerError::Api(format!("Orb not found: {}", action)))
+                }
+                OrbVersionsReply::Rejected(msg) => {
+                    tracing::debug!(
+                        "CircleCI rejected versions(count: {}) for {}: {}",
+                        count,
+                        action,
+                        msg
+                    );
+                    last_rejection = msg;
                 }
             }
-        "#;
-
-        let variables = serde_json::json!({ "name": action.0 });
-        let body = serde_json::to_vec(&GraphQLRequest {
-            query: query.to_string(),
-            variables,
-        })
-        .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        let resp = self
-            .client
-            .post(&self.base_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| PinnerError::Api(e.to_string()))?;
-
-        if resp.status().is_success() {
-            let res: GraphQLResponse<OrbData> = resp
-                .json()
-                .await
-                .map_err(|e| PinnerError::Api(e.to_string()))?;
-            if let Some(data) = res.data {
-                if let Some(orb) = data.orb {
-                    return Ok(orb.versions.into_iter().map(|v| v.version).collect());
-                }
-            }
-            Err(PinnerError::Api(format!("Orb not found: {}", action)))
-        } else {
-            Err(circleci_error(resp.status(), action))
         }
+        Err(rejected(action, &last_rejection))
     }
 
     async fn get_default_branch(
@@ -259,6 +276,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tags, vec!["1.0.0", "1.1.0"]);
+    }
+
+    #[tokio::test]
+    async fn test_circleci_list_tags_asks_for_a_wide_window() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(r"versions\(count: 1000\)".into()))
+            .with_status(200)
+            .with_body(r#"{"data":{"orb":{"versions":[{"version":"6.0.0"},{"version":"4.1.0"}]}}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let provider = ReqwestCircleCiProvider::new(server.url(), None).unwrap();
+        let tags = provider
+            .list_tags(&DependencyName::from("circleci/node"), "orbs")
+            .await
+            .unwrap();
+        assert_eq!(tags, vec!["6.0.0", "4.1.0"]);
+        _m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_circleci_list_tags_falls_back_when_window_is_rejected() {
+        let mut server = mockito::Server::new_async().await;
+        let wide = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(r"versions\(count: 1000\)".into()))
+            .with_status(200)
+            .with_body(r#"{"data":null,"errors":[{"message":"count must be at most 100"}]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let narrow = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(r"versions\(count: 100\)".into()))
+            .with_status(200)
+            .with_body(r#"{"data":{"orb":{"versions":[{"version":"5.0.0"}]}}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let provider = ReqwestCircleCiProvider::new(server.url(), None).unwrap();
+        let tags = provider
+            .list_tags(&DependencyName::from("circleci/node"), "orbs")
+            .await
+            .unwrap();
+        assert_eq!(tags, vec!["5.0.0"]);
+        wide.assert_async().await;
+        narrow.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_circleci_list_tags_reports_rejection() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/")
+            .with_status(200)
+            .with_body(r#"{"data":null,"errors":[{"message":"boom"}]}"#)
+            .expect(2)
+            .create_async()
+            .await;
+
+        let provider = ReqwestCircleCiProvider::new(server.url(), None).unwrap();
+        let err = provider
+            .list_tags(&DependencyName::from("circleci/node"), "orbs")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+        assert!(!err.is_fatal());
+        _m.assert_async().await;
     }
 
     #[tokio::test]

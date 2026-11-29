@@ -45,7 +45,7 @@ To prevent API rate-limiting and accelerate execution, `CachedProvider<T: Remote
 1.  **Memory Cache**: Uses the `moka` crate for high-performance, asynchronous in-memory caching.
 2.  **Disk Cache**: Uses the `cacache` crate for persistent, directory-based caching.
 3.  **Offline Mode**: When offline mode is enabled, network requests are bypassed, and values are exclusively read from cache. If a cache miss occurs, `PinnerError::Offline` is returned. `run_with_config` also returns `PinnerError::Offline` for commands that need the network (`scan`, `verify --check-osv`).
-4.  **Tag Lists**: `list_tags` is cached in memory only (a fresh list each run), and concurrent lookups of the same repository share one request (`moka`'s `try_get_with`; errors are shared via `PinnerError::duplicate`, which keeps their fatality).
+4.  **Tag Lists**: `list_tags` is cached in memory only (a fresh list each run), and concurrent lookups of the same repository share one request (`moka`'s `try_get_with`; errors are shared via `PinnerError::duplicate`, which keeps their fatality). With a zero TTL (`--no-cache`) every call goes to the provider.
 5.  **Cache Keys**: Memory keys include the action, tag and YAML key. Disk keys are additionally scoped by a namespace (`CachedProvider::with_namespace`) that `lib.rs` builds from the configured provider URLs, so results cached for github.com are never served for a GitHub Enterprise host with the same repository names.
 
 ---
@@ -94,7 +94,7 @@ Domain matching (`ProviderRegistry::route`) is a host prefix, over each provider
 3.  **Bitbucket** (`ReqwestBitbucketProvider`): Handles `bitbucket.org` references and the `pipe` key. Data Center branch lookups require an exact `displayId` match.
 4.  **GitLab** (`ReqwestGitLabProvider`): Handles `gitlab.com` references and the `include`/`ref` keys. The latest release skips `upcoming_release` entries.
 5.  **Forgejo** (`ReqwestForgejoProvider`): Handles `codeberg.org` references (domain only). Commits are resolved with `git/commits/{ref}` and releases with `releases/latest`.
-6.  **CircleCI** (`ReqwestCircleCiProvider`): Handles CircleCI `orbs`. A `429` is reported as a fatal rate limit.
+6.  **CircleCI** (`ReqwestCircleCiProvider`): Handles CircleCI `orbs` through the GraphQL API. `list_tags` asks for the newest 1000 versions (`VERSION_WINDOW`) and retries with 100 if the API rejects that query. A `429` is reported as a fatal rate limit.
 
 ---
 

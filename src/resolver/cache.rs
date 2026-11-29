@@ -22,6 +22,7 @@ pub struct CachedProvider<T: RemoteProvider> {
     branch_cache: Cache<(DependencyName, String), BranchName>,
     /// Tag lists, kept in memory only (a fresh list per run) and shared by
     /// concurrent lookups, e.g. `checkout@v3` and `checkout@v4` upgraded together.
+    /// Unused with a zero TTL (`--no-cache`).
     tags_cache: Cache<(DependencyName, String), Arc<Vec<String>>>,
     disk_cache_path: Option<PathBuf>,
     namespace: String,
@@ -217,7 +218,11 @@ impl<T: RemoteProvider> RemoteProvider for CachedProvider<T> {
                 action
             )));
         }
-        // Tag lists are not cached on disk, to avoid stale version lists.
+        // Tag lists are not cached on disk, to avoid stale version lists, and
+        // `--no-cache` (ttl 0) skips the in-memory cache too.
+        if self.ttl.is_zero() {
+            return self.inner.list_tags(action, key).await;
+        }
         let mem_key = (action.clone(), key.to_string());
         let tags = self
             .tags_cache
