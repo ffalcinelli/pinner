@@ -10,9 +10,30 @@ permissions:
   contents: write
 
 jobs:
+  # A tag is only released if the tagged commit passes the checks.
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Run tests
+        run: cargo test --locked --all-targets --all-features
+
   create-release:
     name: Create Release
+    needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify Tag Matches Cargo.toml Version
@@ -32,6 +53,7 @@ jobs:
     name: Release (${{ matrix.target }})
     needs: create-release
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +101,7 @@ jobs:
     needs: build-release
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 30
     # Trusted publishing (OIDC): crates.io trusts release.yml in the `crates-io` environment.
     environment: crates-io
     permissions:
