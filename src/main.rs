@@ -33,12 +33,17 @@ async fn main() -> ExitCode {
     };
     let cli = config.clone().merge_with_cli(cli);
     let implicit_workflows = cli.workflows.is_empty();
+    let quiet = cli.quiet;
 
     if let Err(e) = run_app(cli, config).await {
         let pinner_error = e.root_cause().downcast_ref::<PinnerError>();
 
-        // Verification failures have already printed their details.
-        if matches!(pinner_error, Some(PinnerError::VerificationFailed(_))) {
+        // Verification failures have already printed their report, except in quiet
+        // mode, where a one-line reason still says why a commit or build was blocked.
+        if let Some(PinnerError::VerificationFailed(_)) = pinner_error {
+            if quiet {
+                eprintln!("{} {}", "error:".red().bold(), e);
+            }
             return ExitCode::from(EXIT_VERIFICATION_FAILED);
         }
         eprintln!("{} {:#}", "error:".red().bold(), e);

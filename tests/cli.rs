@@ -38,6 +38,24 @@ fn test_cli_verify_failure() {
 }
 
 #[test]
+fn test_cli_verify_failure_quiet_still_says_why() {
+    let dir = tempdir().unwrap();
+    let wf = dir.path().join("ci.yml");
+    fs::write(&wf, "uses: actions/checkout@v3").unwrap();
+
+    let mut cmd = Command::cargo_bin("pinner").unwrap();
+    cmd.current_dir(dir.path())
+        .env("PINNER_NO_GLOBAL_CONFIG", "1")
+        .arg("--quiet")
+        .arg("--workflows")
+        .arg(wf.to_str().unwrap())
+        .arg("verify");
+    cmd.assert()
+        .code(1)
+        .stderr(predicate::str::contains("Verification failed"));
+}
+
+#[test]
 fn test_cli_verify_success() {
     let dir = tempdir().unwrap();
     let wf = dir.path().join("ci.yml");

@@ -17,7 +17,10 @@ pub mod scanner;
 pub use cli::{Cli, Commands};
 pub use error::PinnerError;
 pub use patcher::{Formatter, Patcher};
-pub use pipeline::init::{init_project, init_project_with_selection, install_git_hook};
+pub use pipeline::init::{
+    init_project, init_project_with_options, init_project_with_selection, install_git_hook,
+    install_git_hook_with_options, SetupOptions,
+};
 pub use pipeline::Pipeline;
 pub use resolver::{CachedProvider, RegistryProvider, RemoteProvider, Resolver};
 pub use scanner::Scanner;
@@ -172,7 +175,9 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
     match cli.command {
         Commands::Pin => pipeline.pin(&paths).await?,
         Commands::Upgrade { interactive, .. } => pipeline.upgrade(&paths, interactive).await?,
-        Commands::Verify { check_osv, strict } => {
+        Commands::Verify {
+            check_osv, strict, ..
+        } => {
             let result = pipeline.verify(&paths, check_osv, strict).await?;
             if cli.format == crate::cli::OutputFormat::Json {
                 println!(
@@ -192,8 +197,14 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
         Commands::Set { action, hash, tag } => {
             pipeline.set(&paths, &action, &hash, tag.as_deref()).await?
         }
-        Commands::InstallHook => install_git_hook()?,
-        Commands::Init => init_project()?,
+        Commands::InstallHook => install_git_hook_with_options(SetupOptions {
+            yes: cli.yes,
+            dry_run: cli.dry_run,
+        })?,
+        Commands::Init => init_project_with_options(SetupOptions {
+            yes: cli.yes,
+            dry_run: cli.dry_run,
+        })?,
         Commands::ExportSbom => pipeline.export_sbom(&paths).await?,
         Commands::Scan { .. } => pipeline.scan(&paths, cli.yes).await?,
         Commands::PrCreate { message, branch } => {

@@ -84,11 +84,15 @@ pub struct Cli {
     /// Force offline mode, preventing any network requests.
     #[arg(long, global = true, env = "PINNER_OFFLINE")]
     pub offline: bool,
-
+    /// Go online even if the configuration sets `offline = true`.
+    #[arg(long, global = true, conflicts_with = "offline")]
+    pub no_offline: bool,
     /// Print what would be changed without actually modifying any files.
-
     #[arg(short, long, global = true)]
     pub dry_run: bool,
+    /// Write changes even if the configuration sets `dry_run = true`.
+    #[arg(long, global = true, conflicts_with = "dry_run")]
+    pub no_dry_run: bool,
     /// GitHub API Token for authentication.
     #[arg(long, global = true, env = "GITHUB_TOKEN")]
     pub github_token: Option<String>,
@@ -211,9 +215,15 @@ pub enum Commands {
         /// Also check the OSV database for known vulnerabilities and compromised hashes during verification.
         #[arg(long, env = "PINNER_CHECK_OSV", conflicts_with = "offline")]
         check_osv: bool,
+        /// Skip OSV checks even if the configuration sets `check_osv = true`.
+        #[arg(long, conflicts_with = "check_osv")]
+        no_check_osv: bool,
         /// Fail verification if any dependency is not explicitly vetted in the configuration.
         #[arg(long, env = "PINNER_STRICT")]
         strict: bool,
+        /// Disable strict mode even if the configuration sets `strict = true`.
+        #[arg(long, conflicts_with = "strict")]
+        no_strict: bool,
     },
     /// Set a specific action to a specific commit SHA.
     Set {
@@ -279,7 +289,9 @@ mod tests {
             cli.command,
             Commands::Verify {
                 check_osv: false,
-                strict: false
+                strict: false,
+                no_check_osv: false,
+                no_strict: false,
             }
         );
     }
@@ -362,7 +374,9 @@ mod tests {
             no_cache: false,
             cache_ttl: None,
             offline: false,
+            no_offline: false,
             dry_run: false,
+            no_dry_run: false,
             github_token: None,
             bitbucket_token: None,
             gitlab_token: None,
@@ -399,6 +413,8 @@ mod tests {
             Commands::Verify {
                 check_osv: true,
                 strict: true,
+                no_check_osv: false,
+                no_strict: false,
             }
         );
     }
