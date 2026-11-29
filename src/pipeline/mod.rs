@@ -91,7 +91,7 @@ impl Pipeline {
         check_osv: bool,
         strict: bool,
     ) -> Result<crate::core::VerificationResult, PinnerError> {
-        let (tasks, _) = self.scanner.collect_tasks(paths).await?;
+        let (tasks, _, skipped_files) = self.scanner.collect_tasks_reporting(paths).await?;
         let formatter = &self.patcher.formatter;
 
         if !formatter.quiet && formatter.format == OutputFormat::Text {
@@ -123,11 +123,17 @@ impl Pipeline {
             })
             .collect();
 
-        let unchecked = if check_osv {
+        let mut unchecked = if check_osv {
             self.apply_remote_checks(&mut findings, strict).await
         } else {
             Vec::new()
         };
+        // A file that could not be read was never checked, so it cannot pass.
+        unchecked.extend(
+            skipped_files
+                .into_iter()
+                .map(|reason| format!("unreadable file ({})", reason)),
+        );
 
         if strict {
             for f in findings
@@ -840,6 +846,26 @@ mod tests {
             false,
         );
         Pipeline::new(Scanner::new(vec![]), resolver, patcher)
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_verify_fails_on_unreadable_files() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("good.yml"),
+            format!("uses: a/b@{}", "1".repeat(40)),
+        )
+        .unwrap();
+        // Not UTF-8: its dependencies cannot be checked.
+        fs::write(dir.path().join("bad.yml"), [0xff, 0xfe, b'x']).unwrap();
+
+        let res = verify_pipeline(MockRegistryProvider::new(), crate::cli::OutputFormat::Text)
+            .verify(&[dir.path().to_path_buf()], false, false)
+            .await
+            .unwrap();
+        assert!(!res.is_success());
+        assert_eq!(res.unchecked.len(), 1);
+        assert!(res.unchecked[0].contains("bad.yml"), "{:?}", res.unchecked);
     }
 
     #[tokio::test]

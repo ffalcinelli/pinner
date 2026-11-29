@@ -87,7 +87,7 @@ The `ProviderRegistry` holds the collection of remote providers. When the `Resol
 ```
 
 ### Registered Providers:
-Domain matching (`ProviderRegistry::route`) is a host prefix: `gitlab.com/group/repo` or `https://codeberg.org/o/r` match, while `org/forgejo-release` does not. The host is stripped before the provider is called, so it sees `group/repo`.
+Domain matching (`ProviderRegistry::route`) is a host prefix, over each provider's well-known host plus the host of its configured URL (`with_configured_host`): `gitlab.com/group/repo` or `https://codeberg.org/o/r` match, while `org/forgejo-release` does not. The host is stripped before the provider is called, so it sees `group/repo`.
 
 1.  **GitHub** (`ReqwestGithubProvider`): Handles `github.com` references for `uses` and `image` keys, and is the fallback. Short `uses:` names in Forgejo/Gitea workflows also go here, since those runners resolve them against GitHub or a faithful mirror.
 2.  **Azure** (`ReqwestAzureProvider`): Handles `task`. Azure Pipelines does not accept a commit SHA for a task, so every lookup returns a non-fatal `PinnerError::Api`: tasks are reported but never rewritten.

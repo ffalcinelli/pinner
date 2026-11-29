@@ -14,6 +14,25 @@ use crate::resolver::provider::RemoteProvider;
 use async_trait::async_trait;
 use std::sync::Arc;
 
+/// Returns `defaults` plus the host (and non-default port) of `api_url`, so a
+/// reference naming a self-hosted instance (`https://git.example.com/org/repo@v1`)
+/// is routed to the provider configured for it.
+fn with_configured_host(defaults: &[&str], api_url: &str) -> Vec<String> {
+    let mut domains: Vec<String> = defaults.iter().map(|d| d.to_string()).collect();
+    if let Ok(url) = reqwest::Url::parse(api_url) {
+        if let Some(host) = url.host_str() {
+            let host = match url.port() {
+                Some(port) => format!("{}:{}", host, port),
+                None => host.to_string(),
+            };
+            if !domains.contains(&host) {
+                domains.push(host);
+            }
+        }
+    }
+    domains
+}
+
 /// A registry for different remote providers.
 ///
 /// It holds a collection of providers and their associated routing metadata
@@ -86,7 +105,7 @@ impl ProviderRegistry {
                 config.bitbucket_token.clone(),
             )?) as Arc<dyn RemoteProvider>,
             ProviderTypeInfo {
-                domains: vec!["bitbucket.org".to_string()],
+                domains: with_configured_host(&["bitbucket.org"], &config.bitbucket_url),
                 keys: vec!["pipe".to_string(), "image".to_string()],
                 variant: "Bitbucket".to_string(),
             },
@@ -101,7 +120,7 @@ impl ProviderRegistry {
                 config.gitlab_token.clone(),
             )?) as Arc<dyn RemoteProvider>,
             ProviderTypeInfo {
-                domains: vec!["gitlab.com".to_string()],
+                domains: with_configured_host(&["gitlab.com"], &config.gitlab_url),
                 keys: vec![
                     "include".to_string(),
                     "image".to_string(),
@@ -120,7 +139,7 @@ impl ProviderRegistry {
                 config.forgejo_token.clone(),
             )?) as Arc<dyn RemoteProvider>,
             ProviderTypeInfo {
-                domains: vec!["codeberg.org".to_string()],
+                domains: with_configured_host(&["codeberg.org"], &config.forgejo_url),
                 keys: vec![],
                 variant: "Forgejo".to_string(),
             },

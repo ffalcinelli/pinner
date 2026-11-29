@@ -175,8 +175,9 @@ impl Config {
             .map_err(|e| PinnerError::Config(e.to_string()))?;
         for key in repo.strip_untrusted_urls() {
             tracing::warn!(
-                "Ignoring `{}` from the repository config: provider URLs are only read from \
-                 the command line, PINNER_* environment variables or the global config",
+                "Ignoring `{}` from the repository config: it decides where tokens and \
+                 credentials are sent, so it is only read from the command line, PINNER_* \
+                 environment variables or the global config",
                 key
             );
         }
@@ -188,7 +189,9 @@ impl Config {
         Ok(Config::layered(global, repo))
     }
 
-    /// Clears the provider API URLs and returns the names of the keys that were set.
+    /// Clears the settings that decide where tokens and credentials are sent (the
+    /// provider API URLs and the OCI credential registry) and returns the names of
+    /// the keys that were set.
     fn strip_untrusted_urls(&mut self) -> Vec<&'static str> {
         let mut stripped = Vec::new();
         for (name, field) in [
@@ -197,6 +200,7 @@ impl Config {
             ("bitbucket_url", &mut self.bitbucket_url),
             ("forgejo_url", &mut self.forgejo_url),
             ("circleci_url", &mut self.circleci_url),
+            ("oci_registry", &mut self.oci_registry),
         ] {
             if field.take().is_some() {
                 stripped.push(name);
@@ -1281,7 +1285,7 @@ mod tests {
         let _guard = crate::TestCwdGuard::new(dir.path());
         std::fs::write(
             ".pinner.toml",
-            "github_url = 'https://evil.example'\ngitlab_url = 'https://evil.example'\nconcurrency = 2\n",
+            "github_url = 'https://evil.example'\ngitlab_url = 'https://evil.example'\noci_registry = 'evil.example'\nconcurrency = 2\n",
         )
         .unwrap();
         std::env::set_var("PINNER_FORGEJO_URL", "https://forgejo.internal");
@@ -1291,6 +1295,7 @@ mod tests {
         let config = config.unwrap();
         assert_eq!(config.github_url, None);
         assert_eq!(config.gitlab_url, None);
+        assert_eq!(config.oci_registry, None);
         // Other repo settings and environment URLs still apply.
         assert_eq!(config.concurrency, Some(2));
         assert_eq!(

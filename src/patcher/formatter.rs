@@ -77,6 +77,21 @@ impl Formatter {
         self.check_ref_security(action, None, hash)
     }
 
+    /// Security status of the reference an update writes, checked like `verify`
+    /// does: images also match `name:tag@digest` entries, using the tag the image
+    /// is written with (inline) or tracks (its version comment).
+    pub fn result_security(&self, res: &UpdateResult) -> HashSecurityStatus {
+        let tag = if res.task.is_image() {
+            res.task.image_tag.as_deref().or(res
+                .new_tag
+                .as_deref()
+                .filter(|t| !crate::core::is_hash_ref(t)))
+        } else {
+            None
+        };
+        self.check_ref_security(&res.action.to_string(), tag, &res.new_sha.to_string())
+    }
+
     /// Checks a pinned reference against the `compromised` and `vetted` lists.
     ///
     /// An entry matches the bare hash or `name@hash` (with or without `docker://` and
@@ -146,7 +161,7 @@ impl Formatter {
                 for res in results {
                     let sha_str = res.new_sha.to_string();
                     if line_str.contains(&sha_str) {
-                        let status = self.check_hash_security(&res.action.to_string(), &sha_str);
+                        let status = self.result_security(res);
                         let status_str =
                             format_security_status(status, self.show_security_feedback);
                         let trimmed_len = line_str.trim_end().len();
@@ -300,6 +315,30 @@ mod tests {
             formatter.check_hash_security("evil/action", "any_hash"),
             HashSecurityStatus::Compromised
         );
+    }
+
+    #[test]
+    fn test_result_security_uses_the_image_tag_like_verify() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let formatter = Formatter::new(
+            OutputFormat::Text,
+            false,
+            vec![format!("alpine:3.20@{}", digest)],
+            vec![],
+            true,
+        );
+        let res = UpdateResult {
+            task: UpdateTask {
+                key: "image".to_string(),
+                ..Default::default()
+            },
+            action: "alpine".into(),
+            path: "ci.yml".into(),
+            old_tag: Some("3.20".to_string()),
+            new_sha: DependencyRef::from(digest.clone()),
+            new_tag: Some("3.20".to_string()),
+        };
+        assert_eq!(formatter.result_security(&res), HashSecurityStatus::Vetted);
     }
 
     #[test]

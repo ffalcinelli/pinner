@@ -100,6 +100,30 @@ mod tests {
     }
 
     #[test]
+    fn test_routing_honors_configured_self_hosted_hosts() {
+        let registry = ProviderRegistry::new(UnifiedProviderConfig {
+            forgejo_url: "https://git.example.com".to_string(),
+            gitlab_url: "https://gitlab.example.com:8443".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let route = |name: &str| {
+            let (_, info, action) = registry.route("uses", &DependencyName::from(name)).unwrap();
+            (info.variant.clone(), action.0)
+        };
+        assert_eq!(
+            route("https://git.example.com/org/act"),
+            ("Forgejo".into(), "org/act".into())
+        );
+        assert_eq!(
+            route("gitlab.example.com:8443/group/proj"),
+            ("GitLab".into(), "group/proj".into())
+        );
+        // Codeberg is still recognized next to the configured host.
+        assert_eq!(route("codeberg.org/o/r").0, "Forgejo");
+    }
+
+    #[test]
     fn test_empty_registry_routes_to_an_error() {
         let registry = ProviderRegistry {
             providers: Vec::new(),

@@ -38,11 +38,25 @@ impl Scanner {
     /// 3. Parses each file's AST and identifies dependencies concurrently.
     ///
     /// Returns a tuple containing the list of all tasks found and a map of file contents
-    /// for later patching.
+    /// for later patching. Paths that could not be read are skipped with a warning;
+    /// use [`Self::collect_tasks_reporting`] to learn which.
     pub async fn collect_tasks(
         &self,
         paths: &[PathBuf],
     ) -> Result<(Vec<UpdateTask>, HashMap<PathBuf, String>), PinnerError> {
+        let (tasks, contents, _) = self.collect_tasks_reporting(paths).await?;
+        Ok((tasks, contents))
+    }
+
+    /// Like [`Self::collect_tasks`], also returning a description of every path that
+    /// was skipped because it could not be read (an unreadable directory, a broken
+    /// symlink, a file that is not valid UTF-8). `verify` fails on these, since
+    /// their dependencies were never checked.
+    pub async fn collect_tasks_reporting(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<(Vec<UpdateTask>, HashMap<PathBuf, String>, Vec<String>), PinnerError> {
+        let mut skipped = Vec::new();
         let mut all_paths = Vec::new();
         // Canonical paths already queued, so overlapping inputs (e.g. a directory and a
         // file inside it, or `wf` and `./wf`) never yield the same file twice.
@@ -70,6 +84,7 @@ impl Scanner {
                     Ok(entry) => entry,
                     Err(e) => {
                         tracing::warn!("Skipping unreadable path: {}", e);
+                        skipped.push(e.to_string());
                         continue;
                     }
                 };
@@ -90,7 +105,9 @@ impl Scanner {
         // We use rayon for data-parallelism across all identified files.
         let results = tokio::task::spawn_blocking(move || {
             use rayon::prelude::*;
-            type CollectResult = Result<Option<(Vec<UpdateTask>, (PathBuf, String))>, PinnerError>;
+            // `Err(String)` inside: the file was skipped, with the reason.
+            type CollectResult =
+                Result<Result<(Vec<UpdateTask>, (PathBuf, String)), String>, PinnerError>;
             let results: Vec<CollectResult> = all_paths
                 .into_par_iter()
                 .map(|path| {
@@ -100,7 +117,7 @@ impl Scanner {
                         Ok(content) => content,
                         Err(e) => {
                             tracing::warn!("Skipping {}: {}", path.display(), e);
-                            return Ok(None);
+                            return Ok(Err(format!("{}: {}", path.display(), e)));
                         }
                     };
 
@@ -117,7 +134,7 @@ impl Scanner {
 
                     let tasks =
                         find_tasks_with(&path, tree.root_node(), content.as_bytes(), &ignore)?;
-                    Ok(Some((tasks, (path, content))))
+                    Ok(Ok((tasks, (path, content))))
                 })
                 .collect();
             results
@@ -129,15 +146,18 @@ impl Scanner {
         let mut final_file_contents = HashMap::new();
 
         for res in results {
-            // Only files with dependencies are kept for patching.
-            let Some((tasks, (path, content))) = res?.filter(|(tasks, _)| !tasks.is_empty()) else {
-                continue;
-            };
-            final_tasks.extend(tasks);
-            final_file_contents.insert(path, content);
+            match res? {
+                Err(reason) => skipped.push(reason),
+                // Only files with dependencies are kept for patching.
+                Ok((tasks, _)) if tasks.is_empty() => {}
+                Ok((tasks, (path, content))) => {
+                    final_tasks.extend(tasks);
+                    final_file_contents.insert(path, content);
+                }
+            }
         }
 
-        Ok((final_tasks, final_file_contents))
+        Ok((final_tasks, final_file_contents, skipped))
     }
 }
 

@@ -418,7 +418,7 @@ impl BaseHttpClient {
     }
 
     /// Returns true if `url` has the same scheme, host and port as the API base URL.
-    fn is_same_origin(&self, url: &str) -> bool {
+    pub(crate) fn is_same_origin(&self, url: &str) -> bool {
         match (
             reqwest::Url::parse(url),
             reqwest::Url::parse(&self.base_url),

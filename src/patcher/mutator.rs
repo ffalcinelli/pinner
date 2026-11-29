@@ -88,9 +88,18 @@ pub fn apply_update_at(
         format!(" # {}", final_suffix)
     };
 
+    // In flow syntax (`{db: {image: postgres:14}, cache: {image: redis:7}}`) several
+    // references can share a line, which has room for only one trailing comment, so
+    // image tags stay inline there (`postgres:14@sha256:…`).
+    let inline_tag = res.task.image_tag.clone().or_else(|| {
+        (res.task.is_image() && !code.is_empty())
+            .then(|| res.new_tag.clone().filter(|t| !is_hash_ref(t)))
+            .flatten()
+    });
+
     let (reference, new_comment) = if res.task.key == "ref" {
         (res.new_sha.to_string(), new_comment)
-    } else if let Some(inline_tag) = &res.task.image_tag {
+    } else if let Some(inline_tag) = &inline_tag {
         // Keep the `name:tag@digest` layout. The tag is already visible inline,
         // so no version comment is added.
         let tag = res
@@ -311,7 +320,23 @@ mod tests {
         );
         assert_eq!(
             out,
-            format!("services: {{db: {{image: postgres@{digest}}}}} # 14\n")
+            format!("services: {{db: {{image: postgres:14@{digest}}}}}\n")
+        );
+    }
+
+    #[test]
+    fn test_apply_update_flow_line_with_two_images_keeps_both_tags() {
+        let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        let out = pin_all(
+            "services: {db: {image: postgres:14}, cache: {image: redis:7}} # note\n",
+            ".github/workflows/ci.yml",
+            digest,
+        );
+        assert_eq!(
+            out,
+            format!(
+                "services: {{db: {{image: postgres:14@{digest}}}, cache: {{image: redis:7@{digest}}}}} # note\n"
+            )
         );
     }
 

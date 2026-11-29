@@ -195,7 +195,9 @@ impl RemoteProvider for ReqwestBitbucketProvider {
                     break;
                 };
                 tags.extend(page.values.into_iter().map(|t| t.name));
-                next = page.next.filter(|n| n.starts_with(&self.base.base_url));
+                // Same scheme, host and port only, so the token is never sent elsewhere
+                // (a prefix check would accept `https://api.bitbucket.org.evil/`).
+                next = page.next.filter(|n| self.base.is_same_origin(n));
             }
         } else {
             let base = format!("{}/tags?limit=100", self.repo_url(action)?);
@@ -406,6 +408,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tags, vec!["v1", "v2"]);
+    }
+
+    #[tokio::test]
+    async fn test_bitbucket_cloud_list_tags_ignores_foreign_next_links() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("GET", "/repositories/o/r/refs/tags?pagelen=100")
+            .with_status(200)
+            .with_body(format!(
+                r#"{{"values":[{{"name":"v1"}}],"next":"{}.evil.example/x"}}"#,
+                server.url()
+            ))
+            .create_async()
+            .await;
+
+        let provider = ReqwestBitbucketProvider::with_type(server.url(), None, true).unwrap();
+        let tags = provider
+            .list_tags(&DependencyName::from("o/r"), "uses")
+            .await
+            .unwrap();
+        assert_eq!(tags, vec!["v1"]);
     }
 
     #[tokio::test]

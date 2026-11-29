@@ -246,7 +246,7 @@ An invalid global file is skipped with a warning. Set `PINNER_NO_GLOBAL_CONFIG=1
 
 ### Custom API URLs (Enterprise instances)
 
-Provider API URLs (`github_url`, `gitlab_url`, `bitbucket_url`, `forgejo_url`, `circleci_url`) are **not** read from the repository's own `.pinner.toml`/`.pinner.yaml`. A repository you check out must not be able to redirect pinner's API requests, and the tokens sent with them, to a host of its choosing. Such keys are ignored with a warning. Set them on the command line, through the environment, or in your global configuration instead:
+Provider API URLs (`github_url`, `gitlab_url`, `bitbucket_url`, `forgejo_url`, `circleci_url`) and `oci_registry` are **not** read from the repository's own `.pinner.toml`/`.pinner.yaml`. A repository you check out must not be able to redirect pinner's API requests, and the tokens sent with them, to a host of its choosing. Such keys are ignored with a warning. Set them on the command line, through the environment, or in your global configuration instead:
 
 ```bash
 pinner --github-url https://github.mycompany.com/api/v3 pin
@@ -276,7 +276,7 @@ Pinner supports multiple CI/CD and git hosting platforms:
 | **AWS ECR** | `image: <acc>.dkr.ecr.<reg>.amazonaws.com/repo:v1` | `PINNER_OCI_PASSWORD` |
 | **CircleCI** | `image: cimg/node:16`, `orbs: node: circleci/node@5` | `CIRCLECI_TOKEN` |
 
-Short `uses: owner/repo@v1` references in Forgejo/Gitea workflows are resolved on GitHub: Forgejo and Gitea runners fetch them from GitHub or a faithful mirror, so the commit SHAs match. References with an explicit host, such as `https://codeberg.org/owner/repo@v1`, are resolved on that host.
+Short `uses: owner/repo@v1` references in Forgejo/Gitea workflows are resolved on GitHub: Forgejo and Gitea runners fetch them from GitHub or a faithful mirror, so the commit SHAs match. References with an explicit host, such as `https://codeberg.org/owner/repo@v1`, are resolved on that host; the hosts of `--forgejo-url`, `--gitlab-url` and `--bitbucket-url` are recognized as well.
 
 Azure Pipelines resolves `task:` references by name and version from its task catalog and does not accept a commit SHA. `verify` reports them as unpinned, while `pin` and `upgrade` leave them unchanged with a warning. Azure `template:` references are pinned through `resources.repositories`, not in place, so they are not scanned.
 

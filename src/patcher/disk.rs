@@ -178,9 +178,7 @@ impl Patcher {
             if interactive {
                 for (i, (old, new)) in patch.changes.iter().enumerate() {
                     let res = &patch.results[i];
-                    let status = self
-                        .formatter
-                        .check_hash_security(&res.action.to_string(), &res.new_sha.to_string());
+                    let status = self.formatter.result_security(res);
                     print!("{}", self.formatter.format_inline_diff(old, new, status));
                 }
                 if !self.ui.confirm_patch(&patch.path)? {

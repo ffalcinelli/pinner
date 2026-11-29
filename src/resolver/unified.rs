@@ -335,10 +335,25 @@ async fn resolve_orb_pin(
     if is_full_version(tag) || tag.starts_with("dev:") {
         return Ok(None);
     }
+    // Orb version lists are never cached, so offline they cannot be resolved. That
+    // must only skip this orb, not abort the run (`Offline` errors are fatal).
+    let not_offline = |e: PinnerError| match e {
+        PinnerError::Offline(msg) => PinnerError::Api(format!(
+            "Skipping orb {}@{} in offline mode: {}",
+            task.action, tag, msg
+        )),
+        other => other,
+    };
     let version = if tag == "volatile" {
-        remote.get_latest_release(&task.action, &task.key).await?
+        remote
+            .get_latest_release(&task.action, &task.key)
+            .await
+            .map_err(not_offline)?
     } else {
-        let tags = remote.list_tags(&task.action, &task.key).await?;
+        let tags = remote
+            .list_tags(&task.action, &task.key)
+            .await
+            .map_err(not_offline)?;
         let best = tags
             .into_iter()
             .filter(|v| orb_version_matches(tag, v))
@@ -354,7 +369,11 @@ async fn resolve_orb_pin(
             }
         }
     };
-    Ok(Some((DependencyRef::Version(version), None)))
+    // Keep the floating constraint (`5`, `volatile`) as the version comment.
+    Ok(Some((
+        DependencyRef::Version(version),
+        Some(tag.to_string()),
+    )))
 }
 
 fn normalize_semver(s: &str) -> String {
@@ -833,7 +852,10 @@ mod tests {
         let res = Resolver::resolve_pin(&orb_task("5"), remote.clone(), registry.clone())
             .await
             .unwrap();
-        assert_eq!(res, Some((DependencyRef::Version("5.10.1".into()), None)));
+        assert_eq!(
+            res,
+            Some((DependencyRef::Version("5.10.1".into()), Some("5".into())))
+        );
 
         // dev orbs have no published version and are left alone.
         let res = Resolver::resolve_pin(&orb_task("dev:alpha"), remote.clone(), registry.clone())
@@ -872,6 +894,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_resolve_pin_orb_offline_is_not_fatal() {
+        let mut remote = MockRemoteProvider::new();
+        remote
+            .expect_list_tags()
+            .returning(|_, _| Err(PinnerError::Offline("no network".into())));
+        let err = Resolver::resolve_pin(
+            &orb_task("5"),
+            Arc::new(remote),
+            Arc::new(MockRegistryProvider::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.is_fatal(), "{err}");
+    }
+
+    #[tokio::test]
     async fn test_resolve_pin_volatile_orb() {
         let mut remote = MockRemoteProvider::new();
         remote
@@ -884,7 +922,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(res, Some((DependencyRef::Version("6.1.0".into()), None)));
+        assert_eq!(
+            res,
+            Some((
+                DependencyRef::Version("6.1.0".into()),
+                Some("volatile".into())
+            ))
+        );
     }
 
     #[tokio::test]
