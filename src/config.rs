@@ -232,24 +232,37 @@ impl Config {
     /// Set `PINNER_NO_GLOBAL_CONFIG` to skip global configuration entirely (useful for
     /// hermetic CI runs and tests).
     pub fn load_global() -> Self {
-        let disabled = std::env::var_os("PINNER_NO_GLOBAL_CONFIG").is_some()
-            || (cfg!(test) && std::env::var_os("PINNER_TEST_ALLOW_GLOBAL").is_none());
+        let disabled = std::env::var_os("PINNER_NO_GLOBAL_CONFIG").is_some() || cfg!(test);
         if disabled {
             return Config::default();
         }
 
-        let candidates = [
+        Self::load_files(&Self::global_config_paths())
+    }
+
+    /// The global config files [`Self::load_global`] reads, lowest precedence first.
+    /// They depend on the platform: `dirs` follows XDG on Linux, `~/Library` on
+    /// macOS and the known folders on Windows.
+    pub fn global_config_paths() -> Vec<PathBuf> {
+        [
             dirs::cache_dir().map(|p| p.join("pinner").join("config.toml")),
             dirs::config_dir().map(|p| p.join("pinner").join("config.toml")),
             dirs::home_dir().map(|p| p.join(".pinner.toml")),
-        ];
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
 
+    /// Merges the existing files of `paths`, in order. Unreadable or invalid files are
+    /// skipped with a warning.
+    fn load_files(paths: &[PathBuf]) -> Self {
         let mut global = Config::default();
-        for path in candidates.into_iter().flatten() {
+        for path in paths {
             if !path.exists() {
                 continue;
             }
-            let parsed = std::fs::read_to_string(&path)
+            let parsed = std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|content| toml::from_str::<Config>(&content).map_err(|e| e.to_string()));
             match parsed {
@@ -989,63 +1002,33 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
     fn test_load_global_with_files() {
-        use std::env;
         use tempfile::tempdir;
 
+        // Built from explicit paths: `dirs` resolves the real locations differently
+        // on each platform and ignores `HOME`/`XDG_*` on Windows.
         let tmp = tempdir().unwrap();
-        let home_path = tmp.path().join("home");
-        let config_path = tmp.path().join("config");
-        let cache_path = tmp.path().join("cache");
-
-        std::fs::create_dir_all(&home_path).unwrap();
-        std::fs::create_dir_all(&config_path).unwrap();
-        std::fs::create_dir_all(&cache_path).unwrap();
-
-        // Write config files
-        let cache_config = cache_path.join("pinner").join("config.toml");
-        std::fs::create_dir_all(cache_config.parent().unwrap()).unwrap();
-        std::fs::write(&cache_config, "vetted = ['cache_vet']\n").unwrap();
-
-        let config_config = config_path.join("pinner").join("config.toml");
-        std::fs::create_dir_all(config_config.parent().unwrap()).unwrap();
-        std::fs::write(&config_config, "vetted = ['config_vet']\n").unwrap();
-
-        let home_config = home_path.join(".pinner.toml");
-        std::fs::write(&home_config, "vetted = ['home_vet']\n").unwrap();
-
-        // Save original env vars
-        let orig_home = env::var_os("HOME");
-        let orig_config = env::var_os("XDG_CONFIG_HOME");
-        let orig_cache = env::var_os("XDG_CACHE_HOME");
-
-        // Set env vars to our temp paths
-        env::set_var("HOME", &home_path);
-        env::set_var("XDG_CONFIG_HOME", &config_path);
-        env::set_var("XDG_CACHE_HOME", &cache_path);
-        env::set_var("PINNER_TEST_ALLOW_GLOBAL", "true");
-
-        let config = Config::load_global();
-
-        env::remove_var("PINNER_TEST_ALLOW_GLOBAL");
-
-        // Restore env vars
-        if let Some(val) = orig_home {
-            env::set_var("HOME", val);
-        } else {
-            env::remove_var("HOME");
+        let cache_config = tmp.path().join("cache").join("pinner").join("config.toml");
+        let config_config = tmp.path().join("config").join("pinner").join("config.toml");
+        let home_config = tmp.path().join("home").join(".pinner.toml");
+        let invalid = tmp.path().join("invalid.toml");
+        for (path, content) in [
+            (&cache_config, "vetted = ['cache_vet']\n"),
+            (&config_config, "vetted = ['config_vet']\n"),
+            (&home_config, "vetted = ['home_vet']\n"),
+            (&invalid, "not = [valid\n"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
         }
-        if let Some(val) = orig_config {
-            env::set_var("XDG_CONFIG_HOME", val);
-        } else {
-            env::remove_var("XDG_CONFIG_HOME");
-        }
-        if let Some(val) = orig_cache {
-            env::set_var("XDG_CACHE_HOME", val);
-        } else {
-            env::remove_var("XDG_CACHE_HOME");
-        }
+
+        let config = Config::load_files(&[
+            cache_config,
+            config_config,
+            invalid,
+            tmp.path().join("missing.toml"),
+            home_config,
+        ]);
 
         let vetted_refs: Vec<String> = config
             .vetted
@@ -1053,9 +1036,20 @@ mod tests {
             .into_iter()
             .map(|e| e.reference)
             .collect();
-        assert!(vetted_refs.contains(&"cache_vet".to_string()));
-        assert!(vetted_refs.contains(&"config_vet".to_string()));
-        assert!(vetted_refs.contains(&"home_vet".to_string()));
+        assert_eq!(vetted_refs, vec!["cache_vet", "config_vet", "home_vet"]);
+    }
+
+    #[test]
+    fn test_global_config_paths_end_with_pinner_files() {
+        let paths = Config::global_config_paths();
+        assert!(!paths.is_empty());
+        for path in &paths {
+            assert!(
+                path.ends_with("pinner/config.toml") || path.ends_with(".pinner.toml"),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]
