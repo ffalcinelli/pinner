@@ -50,7 +50,8 @@ fn test_cli_help() {
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("pinner [OPTIONS] <COMMAND>"));
+        // `pinner.exe [OPTIONS] <COMMAND>` on Windows.
+        .stdout(predicate::str::is_match(r"Usage: pinner(\.exe)? \[OPTIONS\] <COMMAND>").unwrap());
 }
 
 #[test]
