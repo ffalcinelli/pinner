@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - 🦊 **GitLab includes that `verify` skipped silently**: `project:` without `ref`, `remote:` (also in the short form `include: 'https://…'`) without an `integrity` hash, and `component:` without a commit SHA are now reported as unpinned, so `verify` can newly fail. `pin` warns about the first two, which need a key added by hand.
+- 🔏 **Images signed with cosign 3 are no longer reported as unsigned**: Cosign 3 stores signatures as OCI referrers instead of a `.sig` tag, so such images failed `verify --check-osv --strict`. All locations are now checked. The documentation no longer calls this "signature verification": pinner checks that a signature exists, not who made it.
+- 🧾 **SBOM package URLs**: Images use valid `pkg:oci` URLs (digest as version, tag and registry as qualifiers), action subdirectories are subpaths, and GitLab, Codeberg and self-hosted repositories use `pkg:git` instead of `pkg:github`. Orbs, Azure tasks and remote files no longer get an invented URL. Repeated dependencies are listed once.
 - 🎯 **Virtual machines and Dockerfiles are not container images**: `runs: { image: Dockerfile }` in Docker actions, CircleCI `machine: { image: … }` and AppVeyor `image: Visual Studio 2022` were reported as unpinned images that could never be pinned, so `verify` always failed.
 
 ## [0.0.22] - 2026-11-29

@@ -1,66 +1,65 @@
 use crate::error::PinnerError;
+use crate::pipeline::purl::package_url;
 use crate::pipeline::Pipeline;
 use std::path::PathBuf;
 
+#[derive(serde::Serialize)]
+struct Sbom {
+    #[serde(rename = "bomFormat")]
+    bom_format: &'static str,
+    #[serde(rename = "specVersion")]
+    spec_version: &'static str,
+    /// Revision of this document.
+    version: u32,
+    components: Vec<Component>,
+}
+
+#[derive(serde::Serialize, PartialEq, Eq, Hash, Clone)]
+struct Component {
+    #[serde(rename = "type")]
+    component_type: &'static str,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purl: Option<String>,
+}
+
 impl Pipeline {
-    /// Exports an SBOM for all dependencies in the provided paths.
-    pub async fn export_sbom(&self, paths: &[PathBuf]) -> Result<(), PinnerError> {
+    /// Exports a CycloneDX SBOM listing every distinct dependency in the provided paths.
+    ///
+    /// `gitlab_host` is the GitLab instance that `include:` entries refer to.
+    pub async fn export_sbom(
+        &self,
+        paths: &[PathBuf],
+        gitlab_host: &str,
+    ) -> Result<(), PinnerError> {
         let (tasks, _) = self.scanner.collect_tasks(paths).await?;
 
-        #[derive(serde::Serialize)]
-        struct Sbom {
-            #[serde(rename = "bomFormat")]
-            bom_format: String,
-            #[serde(rename = "specVersion")]
-            spec_version: String,
-            components: Vec<Component>,
-        }
-
-        #[derive(serde::Serialize)]
-        struct Component {
-            name: String,
-            version: String,
-            #[serde(rename = "type")]
-            component_type: String,
-            purl: String,
-        }
-
-        let mut components = Vec::new();
-        for task in tasks {
-            let name = task.action.to_string();
-            let version = task
-                .current_tag
-                .clone()
-                .unwrap_or_else(|| "latest".to_string());
-            let is_container = task.is_image();
-
-            let (component_type, purl) = if is_container {
-                (
-                    "container",
-                    format!("pkg:oci/{}@{}", task.action.trim_docker_prefix(), version),
-                )
-            } else if task.key == "pipe" {
-                ("library", format!("pkg:bitbucket/{}@{}", name, version))
-            } else if task.key == "orbs" {
-                ("library", format!("pkg:circleci/{}@{}", name, version))
-            } else {
-                (
-                    "library",
-                    format!("pkg:github/{}@{}", name, version.replace('@', "")),
-                )
-            };
-
-            components.push(Component {
-                name,
-                version,
-                component_type: component_type.to_string(),
-                purl,
-            });
-        }
+        // CycloneDX requires components to be unique.
+        let mut seen = std::collections::HashSet::new();
+        let components = tasks
+            .iter()
+            .map(|task| {
+                let is_image = task.is_image();
+                Component {
+                    component_type: if is_image { "container" } else { "library" },
+                    name: task.action.to_string(),
+                    // Only images have an implied version when none is written.
+                    version: task
+                        .current_tag
+                        .clone()
+                        .or_else(|| is_image.then(|| "latest".to_string())),
+                    purl: package_url(task, gitlab_host),
+                }
+            })
+            .filter(|c| seen.insert(c.clone()))
+            .collect();
 
         let sbom = Sbom {
-            bom_format: "CycloneDX".to_string(),
-            spec_version: "1.5".to_string(),
+            bom_format: "CycloneDX",
+            spec_version: "1.5",
+            version: 1,
             components,
         };
 
@@ -111,7 +110,7 @@ mod tests {
         );
         let pipeline = Pipeline::new(scanner, resolver, patcher);
 
-        let result = pipeline.export_sbom(&[file_path]).await;
+        let result = pipeline.export_sbom(&[file_path], "gitlab.com").await;
         assert!(result.is_ok());
     }
 
@@ -143,7 +142,7 @@ mod tests {
         );
         let pipeline = Pipeline::new(scanner, resolver, patcher);
 
-        let result = pipeline.export_sbom(&[file_path]).await;
+        let result = pipeline.export_sbom(&[file_path], "gitlab.com").await;
         assert!(result.is_ok());
     }
 }

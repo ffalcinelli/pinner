@@ -201,7 +201,11 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
             yes: cli.yes,
             dry_run: cli.dry_run,
         })?,
-        Commands::ExportSbom => pipeline.export_sbom(&paths).await?,
+        Commands::ExportSbom => {
+            let gitlab_host = resolver::routing::url_host(&cli.gitlab_url)
+                .unwrap_or_else(|| "gitlab.com".to_string());
+            pipeline.export_sbom(&paths, &gitlab_host).await?
+        }
         Commands::Scan { .. } => pipeline.scan(&paths, cli.yes).await?,
         Commands::PrCreate { message, branch } => {
             let remote = crate::pipeline::pr::PrRemote {

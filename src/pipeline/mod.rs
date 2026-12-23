@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 pub mod init;
 pub mod pr;
+mod purl;
 pub mod sbom;
 pub mod scan;
 

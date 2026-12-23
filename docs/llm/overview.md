@@ -61,6 +61,7 @@ src/
 │   ├── scan.rs        # scan: OSV/provenance report and .pinner.toml updates (toml_edit).
 │   ├── init.rs        # init and install-hook.
 │   ├── sbom.rs        # export-sbom (CycloneDX).
+│   ├── purl.rs        # Package URLs for the SBOM.
 │   └── pr.rs          # pr-create: git branch/commit/push and the PR/MR API call.
 ├── core/              # Domain Layer: Pure logic and core domain structures.
 │   ├── mod.rs

@@ -21,7 +21,7 @@ Used for action/template repository resolution (e.g., GitHub, GitLab):
 ### 2. `RegistryProvider` (`src/resolver/registry.rs`)
 Used for OCI container image resolution:
 *   `resolve_digest`: Maps an image tag (e.g., `ubuntu:latest`) to its SHA-256 digest (`sha256:abc...`).
-*   `verify_provenance`: Checks for a cosign signature manifest (`sha256-<hex>.sig`). `Ok(false)` means *unsigned*, which callers report as a warning, never as compromised.
+*   `verify_provenance`: Checks that a cosign signature is attached to an image, without validating it. It tries the `sha256-<hex>.sig` tag, the OCI 1.1 referrers API, then the `sha256-<hex>` fallback tag (GHCR has no referrers API). Referrers count only if they are Sigstore bundles with the `cosign/sign` predicate, so attestations are not mistaken for signatures. A `404` means no signature; other failures are errors. `Ok(false)` means *unsigned*, which callers report as a warning, never as compromised.
 
 ### HTTP Error Classification (`BaseHttpClient::handle_error`)
 The GitHub, GitLab and Forgejo providers share `BaseHttpClient`, which records the provider's token variable (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `FORGEJO_TOKEN`) and whether a token is actually sent (blank tokens, and tokens that are not valid header values, count as no token):

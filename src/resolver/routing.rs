@@ -14,21 +14,23 @@ use crate::resolver::provider::RemoteProvider;
 use async_trait::async_trait;
 use std::sync::Arc;
 
+/// Returns the host of `url`, with the port unless it is the default one.
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{}:{}", host, port),
+        None => host.to_string(),
+    })
+}
+
 /// Returns `defaults` plus the host (and non-default port) of `api_url`, so a
 /// reference naming a self-hosted instance (`https://git.example.com/org/repo@v1`)
 /// is routed to the provider configured for it.
 fn with_configured_host(defaults: &[&str], api_url: &str) -> Vec<String> {
     let mut domains: Vec<String> = defaults.iter().map(|d| d.to_string()).collect();
-    if let Ok(url) = reqwest::Url::parse(api_url) {
-        if let Some(host) = url.host_str() {
-            let host = match url.port() {
-                Some(port) => format!("{}:{}", host, port),
-                None => host.to_string(),
-            };
-            if !domains.contains(&host) {
-                domains.push(host);
-            }
-        }
+    if let Some(host) = url_host(api_url).filter(|h| !domains.contains(h)) {
+        domains.push(host);
     }
     domains
 }
@@ -133,7 +135,7 @@ impl ProviderRegistry {
                 variant: "GitLab".to_string(),
             },
         );
-        self.component_host = with_configured_host(&[], &config.gitlab_url).pop();
+        self.component_host = url_host(&config.gitlab_url);
         Ok(())
     }
 

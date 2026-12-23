@@ -505,7 +505,7 @@ fn test_cli_init_yes() {
 #[test]
 fn test_cli_export_sbom() {
     let (dir, wf) = workflow(&format!(
-        "steps:\n  - uses: actions/checkout@{SHA}\n  - uses: docker://alpine:3.20\n"
+        "steps:\n  - uses: actions/checkout@{SHA}\n  - uses: docker://alpine:3.20\n  - uses: actions/checkout@{SHA} # again\n"
     ));
     let out = pinner(dir.path())
         .arg("-w")
@@ -518,6 +518,7 @@ fn test_cli_export_sbom() {
         .clone();
     let sbom: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(sbom["bomFormat"], "CycloneDX");
+    assert_eq!(sbom["version"], 1);
     let purls: Vec<&str> = sbom["components"]
         .as_array()
         .unwrap()
@@ -528,7 +529,7 @@ fn test_cli_export_sbom() {
         purls,
         vec![
             format!("pkg:github/actions/checkout@{SHA}").as_str(),
-            "pkg:oci/alpine@3.20",
+            "pkg:oci/alpine?repository_url=docker.io%2Flibrary%2Falpine&tag=3.20",
         ]
     );
 }

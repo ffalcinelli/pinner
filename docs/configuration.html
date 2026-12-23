@@ -188,7 +188,7 @@
 
                 <div class="border-l-2 border-red-500/30 pl-6">
                     <h3 class="text-xl font-bold text-white mb-2">scan</h3>
-                    <p class="text-gray-400 mb-2">Queries OpenSSF OSV for vulnerabilities, performs Cosign provenance verification for OCI images, and prompts to save vetted whitelists and compromised blacklists in <code>.pinner.toml</code>, keeping its comments. <code>--dry-run</code> only prints the entries, and the command exits with status 1 when compromised dependencies are found.</p>
+                    <p class="text-gray-400 mb-2">Queries OpenSSF OSV for vulnerabilities, checks that OCI images carry a cosign signature, and prompts to save vetted whitelists and compromised blacklists in <code>.pinner.toml</code>, keeping its comments. <code>--dry-run</code> only prints the entries, and the command exits with status 1 when compromised dependencies are found.</p>
                     <p class="text-xs text-gray-400">Supports the <code>--upgrade-strategy</code> flag to scan candidates.</p>
                 </div>
 

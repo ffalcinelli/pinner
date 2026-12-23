@@ -1,5 +1,6 @@
 use crate::core::is_oci_digest;
 use crate::error::PinnerError;
+use crate::resolver::http::{next_page_link, MAX_PAGES};
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::{Method, StatusCode};
@@ -31,7 +32,7 @@ application/vnd.oci.image.manifest.v1+json, \
 application/vnd.docker.distribution.manifest.v2+json";
 
 /// Host serving the Docker Hub registry API.
-const DOCKER_HUB: &str = "registry-1.docker.io";
+pub(crate) const DOCKER_HUB: &str = "registry-1.docker.io";
 
 /// Splits an image name into its registry host and repository path.
 ///
@@ -312,7 +313,19 @@ impl OciRegistryProvider {
             .replace("{registry}", registry)
             .replace("{repository}", repository)
             .replace("{tag}", reference);
+        self.fetch_authenticated(method, &url, registry, repository)
+            .await
+    }
 
+    /// Sends a request for `url` on `registry`, authenticating as described for
+    /// [`Self::fetch_manifest`].
+    async fn fetch_authenticated(
+        &self,
+        method: Method,
+        url: &str,
+        registry: &str,
+        repository: &str,
+    ) -> Result<reqwest::Response, PinnerError> {
         let token = self.get_token(registry, repository).await?;
         let authorization = if !token.is_empty() {
             Some(format!("Bearer {}", token))
@@ -323,7 +336,7 @@ impl OciRegistryProvider {
         };
 
         let resp = self
-            .send_manifest_request(method.clone(), &url, authorization.as_deref())
+            .send_manifest_request(method.clone(), url, authorization.as_deref())
             .await?;
         if resp.status() != StatusCode::UNAUTHORIZED {
             return Ok(resp);
@@ -339,7 +352,7 @@ impl OciRegistryProvider {
                 let token = self
                     .token_from_challenge(&challenge, registry, repository)
                     .await?;
-                self.send_manifest_request(method, &url, Some(&format!("Bearer {}", token)))
+                self.send_manifest_request(method, url, Some(&format!("Bearer {}", token)))
                     .await
             }
             None => Ok(resp),
@@ -368,6 +381,14 @@ impl OciRegistryProvider {
         Ok(resp)
     }
 
+    /// Returns whether a cosign signature is attached to the image. The signature is
+    /// not validated cryptographically.
+    ///
+    /// Cosign has stored signatures in three places, tried in this order:
+    /// 1. the `sha256-<hex>.sig` tag (the default before cosign 3);
+    /// 2. the OCI 1.1 referrers of the image;
+    /// 3. the `sha256-<hex>` tag, the standard fallback listing the referrers on
+    ///    registries without a referrers API, such as GHCR.
     async fn verify_signature(&self, image: &str, digest: &str) -> Result<bool, PinnerError> {
         if self.offline {
             return Err(PinnerError::Offline(format!(
@@ -388,16 +409,130 @@ impl OciRegistryProvider {
 
         let resp = self.head_manifest(registry, &repository, &sig_tag).await?;
         if resp.status().is_success() {
-            Ok(true)
-        } else if resp.status() == StatusCode::NOT_FOUND {
-            Ok(false)
-        } else {
-            Err(PinnerError::Api(format!(
-                "Failed to fetch signature manifest for {}: HTTP {}",
-                image,
-                resp.status()
-            )))
+            return Ok(true);
         }
+        if resp.status() != StatusCode::NOT_FOUND {
+            return Err(signature_error(image, &resp));
+        }
+
+        if self
+            .has_signature_referrer(image, registry, &repository, &digest_str)
+            .await?
+        {
+            return Ok(true);
+        }
+
+        let fallback_tag = format!("sha256-{}", digest_hex);
+        let resp = self
+            .fetch_manifest(Method::GET, registry, &repository, &fallback_tag)
+            .await?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => Ok(false),
+            status if status.is_success() => lists_signature(resp, image).await,
+            _ => Err(signature_error(image, &resp)),
+        }
+    }
+
+    /// Looks for a signature through the OCI 1.1 referrers API. Returns `false` too if
+    /// the registry does not implement it.
+    async fn has_signature_referrer(
+        &self,
+        image: &str,
+        registry: &str,
+        repository: &str,
+        digest: &str,
+    ) -> Result<bool, PinnerError> {
+        let first = self
+            .base_url_template
+            .replace("/manifests/{tag}", "/referrers/{digest}")
+            .replace("{registry}", registry)
+            .replace("{repository}", repository)
+            .replace("{digest}", digest);
+        let mut next = Some(first);
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next.take() else {
+                return Ok(false);
+            };
+            let resp = self
+                .fetch_authenticated(Method::GET, &url, registry, repository)
+                .await?;
+            if matches!(
+                resp.status(),
+                StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED
+            ) {
+                return Ok(false);
+            }
+            if !resp.status().is_success() {
+                return Err(signature_error(image, &resp));
+            }
+            next = next_page_on_same_host(&url, resp.headers());
+            if lists_signature(resp, image).await? {
+                return Ok(true);
+            }
+        }
+        if next.is_none() {
+            return Ok(false);
+        }
+        Err(PinnerError::Api(format!(
+            "The registry lists more than {} pages of referrers for {}",
+            MAX_PAGES, image
+        )))
+    }
+}
+
+/// Resolves the next page of a paginated registry response. Links to other hosts are
+/// ignored, so credentials are never sent there.
+fn next_page_on_same_host(url: &str, headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let current = reqwest::Url::parse(url).ok()?;
+    let next = current.join(&next_page_link(headers)?).ok()?;
+    (next.origin() == current.origin()).then(|| next.to_string())
+}
+
+fn signature_error(image: &str, resp: &reqwest::Response) -> PinnerError {
+    PinnerError::Api(format!(
+        "Failed to fetch signature manifest for {}: HTTP {}",
+        image,
+        resp.status()
+    ))
+}
+
+/// Returns true if the image index in `resp` lists a cosign signature.
+async fn lists_signature(resp: reqwest::Response, image: &str) -> Result<bool, PinnerError> {
+    let index: ReferrersIndex = resp
+        .json()
+        .await
+        .map_err(|e| PinnerError::Api(format!("Invalid referrers list for {}: {}", image, e)))?;
+    Ok(index.manifests.iter().any(Referrer::is_signature))
+}
+
+/// The list of artifacts referring to an image.
+#[derive(Deserialize)]
+struct ReferrersIndex {
+    #[serde(default)]
+    manifests: Vec<Referrer>,
+}
+
+#[derive(Deserialize)]
+struct Referrer {
+    #[serde(rename = "artifactType")]
+    artifact_type: Option<String>,
+    annotations: Option<HashMap<String, String>>,
+}
+
+impl Referrer {
+    /// Returns true for a cosign signature. Sigstore bundles also carry attestations
+    /// (SBOMs, build provenance, …), which are told apart by their predicate type.
+    fn is_signature(&self) -> bool {
+        self.artifact_type
+            .as_deref()
+            .is_some_and(|t| t.starts_with("application/vnd.dev.sigstore.bundle"))
+            && self
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("dev.sigstore.bundle.predicateType"))
+                .is_some_and(|p| p == "https://sigstore.dev/cosign/sign/v1")
     }
 }
 
@@ -778,6 +913,13 @@ mod tests {
             .with_status(404)
             .create_async()
             .await;
+        // Neither the referrers API nor the fallback tag exists.
+        let others = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(404)
+            .expect(2)
+            .create_async()
+            .await;
 
         let mut provider = OciRegistryProvider::new(None, None);
         provider.base_url_template =
@@ -791,6 +933,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!res);
+        others.assert_async().await;
     }
 
     #[tokio::test]
@@ -1058,5 +1201,106 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("ghcr.io/org/repo:v1"));
+    }
+
+    /// Checks an image whose `.sig` tag does not exist, with the given responses from
+    /// the referrers API and the fallback tag.
+    async fn verify_with_referrers(
+        api: (usize, &str),
+        fallback: (usize, &str),
+    ) -> Result<bool, PinnerError> {
+        let hex = "1".repeat(64);
+        let mut server = Server::new_async().await;
+        let _sig = server
+            .mock("HEAD", mockito::Matcher::Any)
+            .with_status(404)
+            .create_async()
+            .await;
+        let _api = server
+            .mock("GET", format!("/v2/o/r/referrers/sha256:{hex}").as_str())
+            .with_status(api.0)
+            .with_body(api.1)
+            .create_async()
+            .await;
+        let _fallback = server
+            .mock("GET", format!("/v2/o/r/manifests/sha256-{hex}").as_str())
+            .with_status(fallback.0)
+            .with_body(fallback.1)
+            .create_async()
+            .await;
+        let mut provider = OciRegistryProvider::new(None, None);
+        provider.base_url_template =
+            format!("{}{}", server.url(), "/v2/{repository}/manifests/{tag}");
+        provider
+            .verify_provenance("localhost/o/r", &format!("sha256:{hex}"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_signature_found_through_referrers() {
+        let bundle = |predicate: &str| {
+            format!(
+                r#"{{"manifests":[{{"digest":"sha256:0"}},
+                    {{"artifactType":"application/vnd.dev.sigstore.bundle.v0.3+json",
+                     "annotations":{{"dev.sigstore.bundle.predicateType":"{predicate}"}}}}]}}"#
+            )
+        };
+        let signature = bundle("https://sigstore.dev/cosign/sign/v1");
+        let attestation = bundle("https://slsa.dev/provenance/v1");
+        let missing = (404, "");
+
+        assert!(verify_with_referrers((200, &signature), missing)
+            .await
+            .unwrap());
+        // GHCR: no referrers API, only the fallback tag.
+        assert!(verify_with_referrers(missing, (200, &signature))
+            .await
+            .unwrap());
+        // An attestation is not a signature.
+        assert!(!verify_with_referrers((200, &attestation), missing)
+            .await
+            .unwrap());
+        assert!(!verify_with_referrers((200, "{}"), (200, &attestation))
+            .await
+            .unwrap());
+        // A failed lookup is not an unsigned image.
+        assert!(verify_with_referrers((403, ""), missing).await.is_err());
+        assert!(verify_with_referrers(missing, (403, "")).await.is_err());
+        assert!(verify_with_referrers((200, "<html>"), missing)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_signature_found_on_a_later_referrers_page() {
+        let hex = "1".repeat(64);
+        let path = format!("/v2/o/r/referrers/sha256:{hex}");
+        let mut server = Server::new_async().await;
+        let _sig = server
+            .mock("HEAD", mockito::Matcher::Any)
+            .with_status(404)
+            .create_async()
+            .await;
+        let _first = server
+            .mock("GET", path.as_str())
+            .with_header("link", &format!(r#"<{path}?page=2>; rel="next""#))
+            .with_body(r#"{"manifests":[]}"#)
+            .create_async()
+            .await;
+        let _second = server
+            .mock("GET", format!("{path}?page=2").as_str())
+            .with_body(
+                r#"{"manifests":[{"artifactType":"application/vnd.dev.sigstore.bundle.v0.3+json",
+                    "annotations":{"dev.sigstore.bundle.predicateType":"https://sigstore.dev/cosign/sign/v1"}}]}"#,
+            )
+            .create_async()
+            .await;
+        let mut provider = OciRegistryProvider::new(None, None);
+        provider.base_url_template =
+            format!("{}{}", server.url(), "/v2/{repository}/manifests/{tag}");
+        assert!(provider
+            .verify_provenance("localhost/o/r", &format!("sha256:{hex}"))
+            .await
+            .unwrap());
     }
 }
