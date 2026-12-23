@@ -61,6 +61,12 @@ impl CiProvider {
             if file_name == "action.yml" || file_name == "action.yaml" {
                 return CiProvider::GitHub;
             }
+            if matches!(
+                file_name.trim_start_matches('.'),
+                "appveyor.yml" | "appveyor.yaml"
+            ) {
+                return CiProvider::AppVeyor;
+            }
             if file_name == "pod.yaml"
                 || file_name == "pod.yml"
                 || file_name == "deployment.yaml"
@@ -101,6 +107,7 @@ impl CiProvider {
             CiProvider::AwsCodeBuild => matches!(key, "image"),
             CiProvider::Tekton => matches!(key, "bundle" | "image"),
             CiProvider::Kubernetes => matches!(key, "image"),
+            CiProvider::AppVeyor => false,
             // Without a known provider, only keys that are unambiguous dependency
             // references are considered; `ref`, `task` or `template` are too generic.
             CiProvider::Unknown => {
@@ -110,6 +117,27 @@ impl CiProvider {
                 )
             }
         }
+    }
+}
+
+/// Returns true for providers using the GitHub Actions workflow syntax.
+fn is_github_like(provider: CiProvider) -> bool {
+    matches!(
+        provider,
+        CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea
+    )
+}
+
+/// Returns false if `key` does not declare a dependency when nested under `context`,
+/// the key of the nearest enclosing mapping pair.
+fn is_dependency_context(provider: CiProvider, context: Option<&str>, key: &str) -> bool {
+    match context {
+        // Step inputs (`with: { image: … }`) are parameters of the action, not
+        // dependencies of the workflow.
+        Some("with") => !is_github_like(provider),
+        // `machine: { image: ubuntu-2204:current }` names a CircleCI VM image.
+        Some("machine") => !(provider == CiProvider::CircleCI && key == "image"),
+        _ => true,
     }
 }
 
@@ -401,18 +429,8 @@ pub fn find_tasks_with(
                     flush(buffered, None, &mut results);
                 }
 
-                // GitHub step inputs (`with: { image: … }`) are parameters of the
-                // action, not dependencies of the workflow.
-                if matches!(
-                    provider,
-                    CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea
-                ) && cap
-                    .node
-                    .parent()
-                    .and_then(|pair| parent_key(pair, content))
-                    .as_deref()
-                    == Some("with")
-                {
+                let context = cap.node.parent().and_then(|pair| parent_key(pair, content));
+                if !is_dependency_context(provider, context.as_deref(), &current_key) {
                     continue;
                 }
 
@@ -429,6 +447,16 @@ pub fn find_tasks_with(
                     None => continue,
                 };
                 let mut val = unquote(v_node.utf8_text(content).unwrap_or(""));
+
+                // A Docker action's `runs.image` is a path to a Dockerfile unless it
+                // names an image explicitly.
+                if is_github_like(provider)
+                    && context.as_deref() == Some("runs")
+                    && current_key == "image"
+                    && !val.starts_with("docker://")
+                {
+                    continue;
+                }
 
                 // GitLab special case: combine 'project' and 'ref' into a single virtual dependency.
                 if current_key == "ref" {
@@ -974,6 +1002,37 @@ job:
             names(&tasks),
             vec![("anchore/scan-action".into(), Some("v3".into()))]
         );
+    }
+
+    #[test]
+    fn test_docker_action_image_is_a_dockerfile_unless_prefixed() {
+        let action = |image: &str| format!("runs:\n  using: docker\n  image: {image}\n");
+        for path in ["Dockerfile", "'Dockerfile'", "../docker/Dockerfile.ci"] {
+            let tasks = scan(".github/actions/x/action.yml", &action(path));
+            assert!(tasks.is_empty(), "{path}: {tasks:?}");
+        }
+        let tasks = scan("action.yml", &action("docker://alpine:3.20"));
+        assert_eq!(
+            names(&tasks),
+            vec![("docker://alpine".into(), Some("3.20".into()))]
+        );
+    }
+
+    #[test]
+    fn test_circleci_machine_image_is_not_a_container() {
+        let yaml = "executors:\n  vm:\n    machine:\n      image: ubuntu-2204:current\njobs:\n  a:\n    machine: { image: windows-server-2022-gui:current }\n  b:\n    docker:\n      - image: cimg/base:2024.01\n";
+        let tasks = scan(".circleci/config.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("cimg/base".into(), Some("2024.01".into()))]
+        );
+    }
+
+    #[test]
+    fn test_appveyor_image_is_a_vm() {
+        for path in ["appveyor.yml", ".appveyor.yml"] {
+            assert!(scan(path, "image: Visual Studio 2022\n").is_empty());
+        }
     }
 
     #[test]

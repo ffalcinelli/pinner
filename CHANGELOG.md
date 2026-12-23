@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - 🧾 **"Compromised" means malicious code**: Advisories are classified by CWE-506 or a `MAL-` ID. An ordinary injection bug whose description mentions a "malicious" file name is now *vulnerable*, and `scan` no longer adds it to `compromised`.
 
+### Fixed
+- 🎯 **Virtual machines and Dockerfiles are not container images**: `runs: { image: Dockerfile }` in Docker actions, CircleCI `machine: { image: … }` and AppVeyor `image: Visual Studio 2022` were reported as unpinned images that could never be pinned, so `verify` always failed.
+
 ## [0.0.22] - 2026-11-29
 
 ### Security

@@ -26,6 +26,8 @@ pub enum CiProvider {
     Tekton,
     /// Kubernetes manifest (`image`).
     Kubernetes,
+    /// AppVeyor (no pinnable references: its `image` names a build VM).
+    AppVeyor,
     /// Fallback for unknown or generic YAML files.
     #[default]
     Unknown,

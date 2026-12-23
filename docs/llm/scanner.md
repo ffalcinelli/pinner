@@ -85,6 +85,7 @@ Each provider activates parsing rules for specific YAML keys:
 | **AWS CodeBuild**| `buildspec` | `image` | OCI Image |
 | **Tekton** | `tekton` | `bundle`, `image` | Tekton Bundle or OCI Image |
 | **Kubernetes** | `kubernetes`, `k8s`, pod/deployment config file names | `image` | OCI Image |
+| **AppVeyor** | `appveyor.yml`, `.appveyor.yml` | none (`image` is a build VM) | - |
 
 ---
 
@@ -94,7 +95,7 @@ Each provider activates parsing rules for specific YAML keys:
 *   `name@ref` splits on `@`; otherwise the last `:` after the final `/` separates an image tag (so `localhost:5000/app` keeps its port).
 *   **Image tag + digest**: For image keys (`image`, `container`, or `docker://` values), `alpine:3.20@sha256:…` yields the name `alpine`, the digest as `current_tag`, and `3.20` as `UpdateTask::image_tag`. `logical_tag()` falls back to `image_tag` when there is no version comment, and the patcher keeps the inline layout.
 *   **Scalars only** (`scalar_value`): the captured value must be a plain or quoted scalar, looking through any anchor (`&name`) or tag. Offsets come from that scalar, so an anchor is never rewritten. Mappings, sequences, aliases, block scalars (`|`, `>`) and tagged sequences such as GitLab's `!reference [...]` are skipped. The exception is `image: { name: ruby:3, entrypoint: [...] }` (GitLab, Bitbucket), where the `name` entry is used.
-*   **Context**: GitHub/Forgejo/Gitea step inputs (`with: { image: … }`) are parameters of an action, not dependencies, and are skipped. Azure `template:` references are never tasks (they are pinned through `resources.repositories`). Files of unknown provider only consider `uses`, `image`, `container`, `pipe`, `orbs` and `bundle`; `ref`, `task` and `template` are too generic there.
+*   **Context**: GitHub/Forgejo/Gitea step inputs (`with: { image: … }`) are parameters of an action, not dependencies, and are skipped (`is_dependency_context`). So are CircleCI `machine: { image: … }` entries, which name a VM, and `runs: { image: Dockerfile }` in Docker actions, unless the value starts with `docker://`. Azure `template:` references are never tasks (they are pinned through `resources.repositories`). Files of unknown provider only consider `uses`, `image`, `container`, `pipe`, `orbs` and `bundle`; `ref`, `task` and `template` are too generic there.
 *   **Skipped values**: Local actions (`./…`) and templated values containing `$`, `{` or `}` (`${{ matrix.image }}`, `$CI_REGISTRY_IMAGE`, `{{ .Values.image }}`) are ignored, since they are resolved by the CI system at run time and cannot be pinned statically.
 
 Pinned-reference detection is shared through `core::is_git_sha`, `is_oci_digest`, `is_hash_ref` and `is_immutable_ref` (`src/core/dependency.rs`). CircleCI orbs count as pinned only at a full `X.Y.Z` version (`is_full_version`); partial versions, `volatile` and `dev:` orbs are mutable.
