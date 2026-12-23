@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - 🧾 **"Compromised" means malicious code**: Advisories are classified by CWE-506 or a `MAL-` ID. An ordinary injection bug whose description mentions a "malicious" file name is now *vulnerable*, and `scan` no longer adds it to `compromised`.
+- 🛠️ **Dependency Bumps**: Upgraded `tree-sitter` to `0.27.3`, `toml` to `1.2.3`, `toml_edit` to `0.25.21`, `similar` to `3.3.0`, and refreshed transitive dependencies, which removes the unmaintained `pin-utils`. The minimum Rust version stays at 1.90.
 
 ### Added
 - 🦊 **GitLab components**: `include: component:` references are verified, pinned to a commit SHA (`…/lint@<sha> # 1.10.0`) and upgraded. `~latest`, `1` and `1.2` resolve to the highest matching release. Components on a host other than the configured `--gitlab-url` are reported but not resolved. Files under `.gitlab/` are recognized as GitLab CI.
