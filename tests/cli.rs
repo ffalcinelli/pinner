@@ -532,3 +532,100 @@ fn test_cli_export_sbom() {
         ]
     );
 }
+
+/// Mocks OSV: no commit has advisories (as is the case for real GitHub Actions
+/// advisories), and the package `name` has the given ones.
+fn osv_server(name: &str, advisories: &str) -> mockito::ServerGuard {
+    let mut server = mockito::Server::new();
+    server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::Regex(r#""commit""#.to_string()))
+        .with_body("{}")
+        .create();
+    server
+        .mock("POST", "/")
+        .match_body(mockito::Matcher::JsonString(format!(
+            r#"{{"package":{{"ecosystem":"GitHub Actions","name":"{name}"}}}}"#
+        )))
+        .with_body(advisories)
+        .create();
+    server
+}
+
+fn mock_tags(name: &str, body: &str) -> mockito::ServerGuard {
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", format!("/repos/{name}/tags?per_page=100").as_str())
+        .with_body(body)
+        .create();
+    server
+}
+
+/// Runs `verify --check-osv` on a workflow using `reference`.
+fn verify_osv(
+    reference: &str,
+    osv: &mockito::ServerGuard,
+    github: &mockito::ServerGuard,
+) -> assert_cmd::assert::Assert {
+    let (dir, wf) = workflow(&format!("steps:\n  - uses: {reference}\n"));
+    pinner(dir.path())
+        .env("PINNER_OSV_URL", osv.url())
+        .env("PINNER_GITHUB_URL", github.url())
+        .arg("-w")
+        .arg(&wf)
+        .args(["verify", "--check-osv"])
+        .assert()
+}
+
+#[test]
+fn test_cli_verify_osv_finds_hijacked_action() {
+    // The commit every tj-actions/changed-files tag pointed to in CVE-2025-30066.
+    let sha = "0e58ed8671d6b60d0890c21b07f8835ace038e67";
+    let osv = osv_server(
+        "tj-actions/changed-files",
+        r#"{"vulns":[{"id":"GHSA-mrrh-fwg8-r2c3","database_specific":{"cwe_ids":["CWE-506"]},
+            "affected":[{"package":{"ecosystem":"GitHub Actions","name":"tj-actions/changed-files"},
+            "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"},{"fixed":"46.0.1"}]}]}]}]}"#,
+    );
+    let github = mock_tags("tj-actions/changed-files", "[]");
+    for comment in ["v45.0.7", "v45"] {
+        verify_osv(
+            &format!("tj-actions/changed-files@{sha} # {comment}"),
+            &osv,
+            &github,
+        )
+        .code(1)
+        .stderr(predicate::str::contains("compromised"))
+        .stderr(predicate::str::contains("GHSA-mrrh-fwg8-r2c3"));
+    }
+}
+
+#[test]
+fn test_cli_verify_osv_uses_release_tag_of_commit() {
+    let osv = osv_server(
+        "actions/download-artifact",
+        r#"{"vulns":[{"id":"GHSA-cxww-7g56-2vh6","database_specific":{"cwe_ids":["CWE-22"]},
+            "affected":[{"package":{"ecosystem":"GitHub Actions","name":"actions/download-artifact"},
+            "ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"4.0.0"},{"fixed":"4.1.3"}]}]}]}]}"#,
+    );
+    let reference = format!("actions/download-artifact@{SHA} # v4");
+    let tagged = |tag: &str| {
+        mock_tags(
+            "actions/download-artifact",
+            &format!(
+                r#"[{{"name":"v4","commit":{{"sha":"{SHA}"}}}},{{"name":"{tag}","commit":{{"sha":"{SHA}"}}}}]"#
+            ),
+        )
+    };
+    verify_osv(&reference, &osv, &tagged("v4.3.0")).success();
+    verify_osv(&reference, &osv, &tagged("v4.1.0"))
+        .code(1)
+        .stderr(predicate::str::contains("vulnerable"));
+
+    // `v4` spans affected and fixed releases: undecided, so it cannot pass.
+    let untagged = mock_tags("actions/download-artifact", "[]");
+    verify_osv(&reference, &osv, &untagged)
+        .code(1)
+        .stderr(predicate::str::contains("cannot tell whether GHSA-cxww"))
+        .stderr(predicate::str::contains("could not be completed"));
+}

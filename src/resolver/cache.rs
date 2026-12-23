@@ -274,4 +274,19 @@ impl<T: RemoteProvider> RemoteProvider for CachedProvider<T> {
 
         Ok(branch)
     }
+    /// Not cached: it is only called for the few dependencies that have advisories.
+    async fn tags_for_commit(
+        &self,
+        action: &DependencyName,
+        sha: &str,
+        key: &str,
+    ) -> Result<Vec<String>, PinnerError> {
+        if self.offline {
+            return Err(PinnerError::Offline(format!(
+                "Network request for the tags of {}@{} is disabled in offline mode",
+                action, sha
+            )));
+        }
+        self.inner.tags_for_commit(action, sha, key).await
+    }
 }

@@ -65,7 +65,8 @@ src/
 ├── core/              # Domain Layer: Pure logic and core domain structures.
 │   ├── mod.rs
 │   ├── dependency.rs  # Domain types for dependencies, references, CI providers, SHA/digest helpers.
-│   └── update.rs      # Structures representing scan/resolution targets.
+│   ├── update.rs      # Structures representing scan/resolution targets.
+│   └── version.rs     # Relaxed version parsing and OSV range matching.
 ├── scanner/           # Scanning Layer: Traverses directories and parses syntax trees.
 │   ├── mod.rs
 │   ├── walker.rs      # File system traversal (ignore crate) with parallel parsing (rayon).

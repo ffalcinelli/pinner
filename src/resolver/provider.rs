@@ -59,6 +59,19 @@ pub trait RemoteProvider: Send + Sync {
         action: &DependencyName,
         key: &str,
     ) -> Result<BranchName, PinnerError>;
+
+    /// Returns the tags that currently point at the commit `sha`.
+    ///
+    /// The default is an empty list, for providers that cannot look this up.
+    /// Decorators and facades must forward the call, or the result is lost.
+    async fn tags_for_commit(
+        &self,
+        _action: &DependencyName,
+        _sha: &str,
+        _key: &str,
+    ) -> Result<Vec<String>, PinnerError> {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]

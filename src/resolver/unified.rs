@@ -1,12 +1,13 @@
 use colored::Colorize;
 
 use crate::cli::UpgradeStrategy;
+use crate::core::version::{is_exact_version, parse_relaxed_semver, Applicability};
 use crate::core::{
-    is_full_version, is_git_sha, is_hash_ref, orb_version_matches, DependencyRef, UpdateResult,
-    UpdateTask,
+    is_full_version, is_git_sha, is_hash_ref, orb_version_matches, DependencyName, DependencyRef,
+    UpdateResult, UpdateTask,
 };
 use crate::error::PinnerError;
-use crate::resolver::osv::OsvClient;
+use crate::resolver::osv::{OsvAssessment, OsvClient};
 use crate::resolver::provider::RemoteProvider;
 use crate::resolver::registry::RegistryProvider;
 use futures::stream::{self, StreamExt};
@@ -56,11 +57,69 @@ impl Resolver {
     }
 
     /// Queries OSV for a commit and classifies its advisories.
-    pub async fn assess_commit(
-        &self,
-        commit: &str,
-    ) -> Result<crate::resolver::osv::OsvAssessment, PinnerError> {
+    ///
+    /// OSV indexes GitHub Actions advisories by package, not by commit: use
+    /// [`Self::assess_dependency`] for `uses:` references.
+    pub async fn assess_commit(&self, commit: &str) -> Result<OsvAssessment, PinnerError> {
         self.osv.assess_commit(commit).await
+    }
+
+    /// Assesses a dependency pinned to the commit `sha`.
+    ///
+    /// The commit itself is looked up, and for a GitHub action (`key` is `uses`) so
+    /// are the advisories of its repository, which list affected *versions*. The
+    /// version is the exact release tag on `sha`, or else the version comment
+    /// (`version`). Returns an error if an advisory may apply but the version is not
+    /// known precisely enough to tell: that must not look like a clean result.
+    pub async fn assess_dependency(
+        &self,
+        action: &DependencyName,
+        sha: &str,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<OsvAssessment, PinnerError> {
+        let mut assessment = self.osv.assess_commit(sha).await?;
+
+        let repository = (key == "uses")
+            .then(|| action.github_repository())
+            .flatten();
+        let Some(repository) = repository else {
+            return Ok(assessment);
+        };
+        let advisories = self.osv.query_package(repository).await?;
+        if advisories.is_empty() {
+            return Ok(assessment);
+        }
+
+        let (tags, tags_error) = match self.remote.tags_for_commit(action, sha, key).await {
+            Ok(tags) => (tags, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let versions = known_versions(&tags, version);
+
+        let mut undecided = Vec::new();
+        for package_advisory in advisories {
+            match package_advisory.applies_to(&versions) {
+                Applicability::Affected => assessment.add(package_advisory.advisory),
+                Applicability::Unknown => undecided.push(package_advisory.advisory.id),
+                Applicability::NotAffected => {}
+            }
+        }
+        if !assessment.advisories.is_empty() {
+            return Ok(assessment);
+        }
+        if let Some(e) = tags_error {
+            return Err(e);
+        }
+        if !undecided.is_empty() {
+            return Err(PinnerError::Api(format!(
+                "cannot tell whether {} applies, because no release tag or exact version \
+                 comment identifies the version of this commit. Add a comment such as \
+                 `# v1.2.3`, or add the reference to `vetted` after reviewing it",
+                undecided.join(", ")
+            )));
+        }
+        Ok(assessment)
     }
 
     /// Resolves a batch of tasks into results.
@@ -253,6 +312,28 @@ impl Resolver {
     }
 }
 
+/// The versions a commit is known by, most reliable source first: exact release tags
+/// on the commit, an exact version comment, then partial tags and comments.
+///
+/// Moving tags are ignored once an exact one is known: a good commit tagged both
+/// `v1` and `v1.3.2` must not match an advisory about what `v1` once pointed to.
+fn known_versions(tags: &[String], comment: Option<&str>) -> Vec<String> {
+    let exact: Vec<String> = tags
+        .iter()
+        .filter(|t| is_exact_version(t))
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    match comment {
+        Some(c) if is_exact_version(c) => vec![c.to_string()],
+        _ if !tags.is_empty() => tags.to_vec(),
+        Some(c) => vec![c.to_string()],
+        None => Vec::new(),
+    }
+}
+
 /// Re-resolves the digest for the tag an image tracks.
 ///
 /// The tag comes from the reference itself or, for already pinned images, from the
@@ -376,64 +457,6 @@ async fn resolve_orb_pin(
     )))
 }
 
-fn normalize_semver(s: &str) -> String {
-    let s = s.trim_start_matches('v');
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts[0].is_empty() {
-        return s.to_string();
-    }
-    if !parts[0].chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return s.to_string();
-    }
-
-    if parts.len() == 1 {
-        let part = parts[0];
-        if let Some((num, rest)) = split_numeric_prefix(part) {
-            if rest.is_empty() {
-                format!("{}.0.0", num)
-            } else {
-                format!("{}.0.0{}", num, rest)
-            }
-        } else {
-            s.to_string()
-        }
-    } else if parts.len() == 2 {
-        let major = parts[0];
-        let minor_part = parts[1];
-        if let Some((num, rest)) = split_numeric_prefix(minor_part) {
-            if rest.is_empty() {
-                format!("{}.{}.0", major, num)
-            } else {
-                format!("{}.{}.0{}", major, num, rest)
-            }
-        } else {
-            s.to_string()
-        }
-    } else {
-        s.to_string()
-    }
-}
-
-fn split_numeric_prefix(s: &str) -> Option<(String, String)> {
-    let mut num_end = 0;
-    for c in s.chars() {
-        if c.is_ascii_digit() {
-            num_end += 1;
-        } else {
-            break;
-        }
-    }
-    if num_end > 0 {
-        Some((s[..num_end].to_string(), s[num_end..].to_string()))
-    } else {
-        None
-    }
-}
-
-fn parse_relaxed_semver(s: &str) -> Option<semver::Version> {
-    semver::Version::parse(&normalize_semver(s)).ok()
-}
-
 fn is_newer(new_tag: &str, current_tag: &str) -> bool {
     match (
         parse_relaxed_semver(new_tag),
@@ -449,20 +472,10 @@ fn is_newer(new_tag: &str, current_tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{BranchName, DependencyName};
+    use crate::core::BranchName;
     use crate::resolver::provider::MockRemoteProvider;
     use crate::resolver::registry::MockRegistryProvider;
     use mockall::predicate::{always, eq};
-
-    #[test]
-    fn test_normalize_semver() {
-        assert_eq!(normalize_semver("v3"), "3.0.0");
-        assert_eq!(normalize_semver("3-alpha"), "3.0.0-alpha");
-        assert_eq!(normalize_semver("4.1"), "4.1.0");
-        assert_eq!(normalize_semver("4.1-beta"), "4.1.0-beta");
-        assert_eq!(normalize_semver("v1.2.3"), "1.2.3");
-        assert_eq!(normalize_semver("main"), "main");
-    }
 
     #[test]
     fn test_is_newer() {
@@ -1169,5 +1182,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res, None);
+    }
+
+    #[test]
+    fn test_known_versions_prefers_exact_tags_then_exact_comment() {
+        let v = |tags: &[&str], comment| {
+            let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+            known_versions(&tags, comment)
+        };
+        assert_eq!(v(&["v1", "v1.3.2"], Some("v1")), vec!["v1.3.2"]);
+        assert_eq!(v(&["v1"], Some("v1.3.2")), vec!["v1.3.2"]);
+        assert_eq!(v(&["v1"], Some("main")), vec!["v1"]);
+        assert_eq!(v(&[], Some("v1")), vec!["v1"]);
+        assert!(v(&[], None).is_empty());
     }
 }

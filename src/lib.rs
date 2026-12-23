@@ -745,6 +745,16 @@ vetted = [
             .create_async()
             .await;
         let _clean = advisory(sha('3'), r#"{"vulns":[]}"#).create_async().await;
+        // None of the repositories has advisories of its own.
+        let _packages = osv
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"package":{"ecosystem":"GitHub Actions"}}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
 
         let dir = tempdir().unwrap();
         let _guard = TestCwdGuard::new(dir.path());

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- 🔒 **`--check-osv` finds hijacked and vulnerable actions**: Pinner asked OSV only about commits, but OSV lists GitHub Actions advisories by repository and version. Even the malicious `tj-actions/changed-files` commit of CVE-2025-30066 was reported as clean. `verify --check-osv` and `scan` now also look up the repository's advisories and match them against the version of the pinned commit, taken from its release tag or version comment. `verify` can therefore newly fail for actions with known advisories. If an advisory may apply but the version cannot be determined, the reference is reported as *unchecked* and fails; use an exact comment (`# v1.2.3`) or add the hash to `vetted`. The `owner/repo` names of your actions are now sent to OSV.
+
+### Changed
+- 🧾 **"Compromised" means malicious code**: Advisories are classified by CWE-506 or a `MAL-` ID. An ordinary injection bug whose description mentions a "malicious" file name is now *vulnerable*, and `scan` no longer adds it to `compromised`.
+
 ## [0.0.22] - 2026-11-29
 
 ### Security

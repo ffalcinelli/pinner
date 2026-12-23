@@ -317,4 +317,15 @@ impl RemoteProvider for UnifiedProvider {
         let (provider, _, action) = self.registry.route(key, action)?;
         provider.get_default_branch(&action, key).await
     }
+
+    async fn tags_for_commit(
+        &self,
+        action: &DependencyName,
+        sha: &str,
+        key: &str,
+    ) -> Result<Vec<String>, PinnerError> {
+        validate_url_component("dependency", &action.0)?;
+        let (provider, _, action) = self.registry.route(key, action)?;
+        provider.tags_for_commit(&action, sha, key).await
+    }
 }

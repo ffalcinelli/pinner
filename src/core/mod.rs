@@ -5,6 +5,7 @@
 
 pub mod dependency;
 pub mod update;
+pub mod version;
 
 pub use dependency::{
     is_full_version, is_git_sha, is_hash_ref, is_immutable_ref, is_oci_digest, orb_version_matches,

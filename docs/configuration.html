@@ -159,7 +159,7 @@
                     <div class="text-xs text-gray-400">
                         Options:
                         <ul class="list-disc pl-5 mt-1 space-y-1">
-                            <li><code>--check-osv</code>: Query OpenSSF OSV to fail validation if any dependency hash has known vulnerabilities or supply chain compromises (requires online connection). A lookup that cannot be completed is reported as <em>unchecked</em> and also fails validation.</li>
+                            <li><code>--check-osv</code>: Query OpenSSF OSV to fail validation if any dependency hash or GitHub action release has known vulnerabilities or supply chain compromises (requires online connection). A lookup that cannot be completed is reported as <em>unchecked</em> and also fails validation.</li>
                             <li><code>--strict</code>: Fail validation if any dependency is not explicitly added to the <code>vetted</code> whitelist in <code>.pinner.toml</code>.</li>
                             <li><code>--format &lt;TYPE&gt;</code>: Format verify output. Select <code>github</code> for GHA workflow error annotations, or <code>junit</code> for integration test reports. (Default in GitHub Action is <code>github</code>).</li>
                         </ul>

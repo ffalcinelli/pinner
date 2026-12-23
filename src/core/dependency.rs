@@ -70,6 +70,26 @@ impl DependencyName {
             &trimmed[..len]
         }
     }
+
+    /// Returns `owner/repo` if this `uses:` reference names a GitHub repository,
+    /// either in the short form (`actions/checkout`) or with a `github.com` host.
+    ///
+    /// Images, local paths and references to other hosts yield `None`.
+    pub fn github_repository(&self) -> Option<&str> {
+        if self.is_docker() {
+            return None;
+        }
+        let name = self.0.as_str();
+        let name = name.strip_prefix("https://").unwrap_or(name);
+        let name = name.strip_prefix("github.com/").unwrap_or(name);
+        let (owner, rest) = name.split_once('/')?;
+        let repo = rest.split('/').next()?;
+        // GitHub owners never contain dots or colons, but host names do.
+        if owner.is_empty() || repo.is_empty() || owner.contains(['.', ':']) {
+            return None;
+        }
+        Some(&name[..owner.len() + 1 + repo.len()])
+    }
 }
 
 impl fmt::Display for DependencyName {
@@ -274,5 +294,32 @@ mod tests {
         assert!(!orb_version_matches("5", "52.0.0"));
         assert!(!orb_version_matches("5", "6.0.0"));
         assert!(!orb_version_matches("5", "5.2"));
+    }
+
+    #[test]
+    fn test_github_repository() {
+        let repo = |s: &str| {
+            DependencyName::from(s)
+                .github_repository()
+                .map(String::from)
+        };
+        assert_eq!(
+            repo("actions/checkout").as_deref(),
+            Some("actions/checkout")
+        );
+        assert_eq!(
+            repo("github/codeql-action/init").as_deref(),
+            Some("github/codeql-action")
+        );
+        assert_eq!(repo("https://github.com/o/r").as_deref(), Some("o/r"));
+        for other in [
+            "docker://ghcr.io/o/r",
+            "https://codeberg.org/o/r",
+            "git.example.com/o/r",
+            "localhost:3000/o/r",
+            "checkout",
+        ] {
+            assert_eq!(repo(other), None, "{other}");
+        }
     }
 }
