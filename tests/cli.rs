@@ -629,3 +629,59 @@ fn test_cli_verify_osv_uses_release_tag_of_commit() {
         .stderr(predicate::str::contains("cannot tell whether GHSA-cxww"))
         .stderr(predicate::str::contains("could not be completed"));
 }
+
+#[test]
+fn test_cli_gitlab_includes_verify_pin_verify() {
+    let mut gitlab = mockito::Server::new();
+    gitlab
+        .mock(
+            "GET",
+            "/api/v4/projects/group%2Fproject/repository/tags?per_page=100",
+        )
+        .with_body(r#"[{"name":"1.4.2"},{"name":"1.10.0"},{"name":"2.0.0-rc.1"}]"#)
+        .create();
+    gitlab
+        .mock(
+            "GET",
+            "/api/v4/projects/group%2Fproject/repository/commits/1.10.0",
+        )
+        .with_body(format!(r#"{{"id":"{SHA}"}}"#))
+        .create();
+
+    let dir = tempdir().unwrap();
+    let ci = dir.path().join(".gitlab-ci.yml");
+    let run = |args: &[&str]| {
+        pinner(dir.path())
+            .env("PINNER_GITLAB_URL", gitlab.url())
+            .args(args)
+            .assert()
+    };
+
+    fs::write(
+        &ci,
+        "include:\n  - component: $CI_SERVER_FQDN/group/project/lint@~latest\n    inputs: {stage: test}\n",
+    )
+    .unwrap();
+    run(&["verify"]).code(1);
+    run(&["--yes", "pin"]).success();
+    assert_eq!(
+        fs::read_to_string(&ci).unwrap(),
+        format!("include:\n  - component: $CI_SERVER_FQDN/group/project/lint@{SHA} # 1.10.0\n    inputs: {{stage: test}}\n")
+    );
+    run(&["verify"]).success();
+
+    // These are reported, but `pin` and `set` never write a broken include.
+    let floating = "include:\n  - project: group/project\n    file: /a.yml\n  - remote: https://example.com/a.yml\n";
+    fs::write(&ci, floating).unwrap();
+    run(&["verify"])
+        .code(1)
+        .stderr(predicate::str::contains("group/project@HEAD"));
+    run(&["--yes", "pin"])
+        .success()
+        .stderr(predicate::str::contains("a `ref:` with a commit SHA"))
+        .stderr(predicate::str::contains("an `integrity:` hash"));
+    run(&["--yes", "set", "group/project", SHA])
+        .code(2)
+        .stderr(predicate::str::contains("no version to replace"));
+    assert_eq!(fs::read_to_string(&ci).unwrap(), floating);
+}

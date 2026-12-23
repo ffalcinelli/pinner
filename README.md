@@ -267,7 +267,7 @@ Pinner supports multiple CI/CD and git hosting platforms:
 | Forge / Platform | Syntax Examples | Env Var for Token |
 |-------|---------|-------------------|
 | GitHub | `actions/checkout@v4` | `GITHUB_TOKEN` |
-| GitLab | `include: project: 'org/repo'` | `GITLAB_TOKEN` |
+| GitLab | `include:` with `project`, `component` or `remote` | `GITLAB_TOKEN` |
 | Bitbucket | `pipe: atlassian/aws-s3-deploy:1.0.0` | `BITBUCKET_TOKEN` |
 | Forgejo/Gitea | `uses: https://codeberg.org/owner/action@v1` | `FORGEJO_TOKEN` |
 | **Tekton Pipelines** | `bundle: gcr.io/tekton-catalog/git-clone:0.1` | (Public bundles only) |
@@ -275,6 +275,8 @@ Pinner supports multiple CI/CD and git hosting platforms:
 | **Azure Pipelines** | `task: NodeTool@0` (reported, not pinned) | — |
 | **AWS ECR** | `image: <acc>.dkr.ecr.<reg>.amazonaws.com/repo:v1` | `PINNER_OCI_PASSWORD` |
 | **CircleCI** | `image: cimg/node:16`, `orbs: node: circleci/node@5` | `CIRCLECI_TOKEN` |
+
+GitLab `project:` includes without a `ref`, and `remote:` includes without an `integrity: sha256-…` hash, are reported by `verify` but must be fixed by hand, because pinning them means adding a key. Files included with `local:` are not followed: pass them with `-w` (e.g. `-w .gitlab-ci.yml -w .gitlab/`). For self-hosted instances, set `--gitlab-url`, which is also what `$CI_SERVER_FQDN` stands for.
 
 Short `uses: owner/repo@v1` references in Forgejo/Gitea workflows are resolved on GitHub: Forgejo and Gitea runners fetch them from GitHub or a faithful mirror, so the commit SHAs match. References with an explicit host, such as `https://codeberg.org/owner/repo@v1`, are resolved on that host; the hosts of `--forgejo-url`, `--gitlab-url` and `--bitbucket-url` are recognized as well.
 

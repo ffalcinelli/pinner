@@ -1,7 +1,7 @@
 //! Provider routing: the [`ProviderRegistry`] of forge clients and the
 //! [`UnifiedProvider`] facade that dispatches each lookup to one of them.
 
-use crate::core::{BranchName, DependencyName, DependencyRef};
+use crate::core::{BranchName, DependencyName, DependencyRef, GITLAB_INSTANCE_VARIABLES};
 use crate::error::PinnerError;
 use crate::resolver::azure::ReqwestAzureProvider;
 use crate::resolver::bitbucket::ReqwestBitbucketProvider;
@@ -40,6 +40,8 @@ fn with_configured_host(defaults: &[&str], api_url: &str) -> Vec<String> {
 #[derive(Clone)]
 pub struct ProviderRegistry {
     pub providers: Vec<(Arc<dyn RemoteProvider>, ProviderTypeInfo)>,
+    /// Host of the configured GitLab instance, where CI/CD components are looked up.
+    pub component_host: Option<String>,
 }
 
 /// Metadata used to route a dependency request to the correct provider.
@@ -58,6 +60,7 @@ impl ProviderRegistry {
     pub fn new(config: UnifiedProviderConfig) -> Result<Self, PinnerError> {
         let mut registry = Self {
             providers: Vec::new(),
+            component_host: None,
         };
 
         // GitHub is the primary provider and also handles Azure tasks (which are hosted on GitHub).
@@ -125,10 +128,12 @@ impl ProviderRegistry {
                     "include".to_string(),
                     "image".to_string(),
                     "ref".to_string(),
+                    "component".to_string(),
                 ],
                 variant: "GitLab".to_string(),
             },
         );
+        self.component_host = with_configured_host(&[], &config.gitlab_url).pop();
         Ok(())
     }
 
@@ -180,12 +185,22 @@ impl ProviderRegistry {
     /// their runners resolve them against GitHub or a faithful mirror of it, so the
     /// SHAs match, whereas `codeberg.org/owner/repo` is usually a different repository.
     ///
-    /// Returns an error only if no provider is registered.
+    /// GitLab components (`host/group/project/name`) are handled first: they live on
+    /// the instance running the pipeline, so any host other than the configured one is
+    /// an error, never a lookup of the same path on the configured instance.
+    ///
+    /// Otherwise returns an error only if no provider is registered.
     pub fn route(
         &self,
         key: &str,
         action: &DependencyName,
     ) -> Result<(Arc<dyn RemoteProvider>, &ProviderTypeInfo, DependencyName), PinnerError> {
+        if key == "component" {
+            let project = self.component_project(action)?;
+            let (provider, info) = self.provider_for_key(key)?;
+            return Ok((provider.clone(), info, project));
+        }
+
         let action_str = action.0.as_str();
         let without_scheme = action_str
             .strip_prefix("https://")
@@ -203,13 +218,49 @@ impl ProviderRegistry {
             }
         }
 
-        let (provider, info) = self
-            .providers
+        let (provider, info) = self.provider_for_key(key)?;
+        Ok((provider.clone(), info, action.clone()))
+    }
+
+    /// Returns the provider handling `key`, or the first one registered.
+    fn provider_for_key(
+        &self,
+        key: &str,
+    ) -> Result<&(Arc<dyn RemoteProvider>, ProviderTypeInfo), PinnerError> {
+        self.providers
             .iter()
             .find(|(_, info)| info.keys.iter().any(|k| k == key))
             .or_else(|| self.providers.first())
-            .ok_or_else(|| PinnerError::Config("No remote providers are registered".into()))?;
-        Ok((provider.clone(), info, action.clone()))
+            .ok_or_else(|| PinnerError::Config("No remote providers are registered".into()))
+    }
+
+    /// Returns the project of a component reference, `group/project` for
+    /// `$CI_SERVER_FQDN/group/project/name`.
+    fn component_project(&self, action: &DependencyName) -> Result<DependencyName, PinnerError> {
+        let invalid = || {
+            PinnerError::Api(format!(
+                "Invalid component {}: expected <host>/<project path>/<component name>",
+                action
+            ))
+        };
+        let (host, path) = action.0.split_once('/').ok_or_else(invalid)?;
+        let is_configured_host = GITLAB_INSTANCE_VARIABLES.contains(&host)
+            || self
+                .component_host
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(host));
+        if !is_configured_host {
+            return Err(PinnerError::Api(format!(
+                "Component {} is on {}, which is not the configured GitLab instance; \
+                 set --gitlab-url to that instance",
+                action, host
+            )));
+        }
+        let (project, _name) = path.rsplit_once('/').ok_or_else(invalid)?;
+        if !project.contains('/') {
+            return Err(invalid());
+        }
+        Ok(DependencyName::from(project))
     }
 
     /// Returns the provider [`Self::route`] selects.

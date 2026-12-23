@@ -24,7 +24,7 @@ To get deep contextual understanding of specific codebase components, refer to t
 - **Zero-Regress Formatting**: Modifies workflow files surgically using AST-based byte offsets to preserve exact spacing, indentation, and trailing comments. Never re-serializes YAML.
 - **Multi-Platform Support**: Pin dependencies across virtually any CI/CD and container manifest ecosystem:
   - **GitHub Actions**: `uses`, `image`
-  - **GitLab CI**: `include`, `image`, `ref`
+  - **GitLab CI**: `include` (`project` + `ref`, `component`, `remote`), `image`
   - **Bitbucket Pipelines**: `pipe`, `image`
   - **Forgejo / Gitea**: `uses`, `image`
   - **CircleCI**: `image`, `orbs`

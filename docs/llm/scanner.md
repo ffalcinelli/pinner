@@ -26,7 +26,7 @@ The scanner recursively walks target paths looking for workflow configurations. 
 ### Tree-Sitter AST Query
 
 The `USES_QUERY` static query captures:
-1.  Standard key-value pairs where the key matches any of the dependency triggers (`uses`, `image`, `pipe`, `include`, `ref`, `task`, `template`, `bundle`, `container`). Both block pairs (`block_mapping_pair`) and flow pairs (`flow_pair`, as in `- { uses: a/b@v1 }`) are matched, and keys may be plain or quoted (`"uses":`). The query below is abridged; see `USES_QUERY` in `parser.rs`.
+1.  Standard key-value pairs where the key matches any of the dependency triggers (`uses`, `image`, `pipe`, `include`, `project`, `component`, `remote`, `ref`, `task`, `template`, `bundle`, `container`). Both block pairs (`block_mapping_pair`) and flow pairs (`flow_pair`, as in `- { uses: a/b@v1 }`) are matched, and keys may be plain or quoted (`"uses":`). The query below is abridged; see `USES_QUERY` in `parser.rs`.
 2.  CircleCI nested `orbs` declarations (nested map parser).
 3.  Line comments (`comment`), which are matched with preceding values to preserve comments.
 
@@ -77,7 +77,7 @@ Each provider activates parsing rules for specific YAML keys:
 | CI Provider | Match Path Pattern | Supported Keys | Resolution Target Type |
 | :--- | :--- | :--- | :--- |
 | **GitHub** | `.github/workflows`, `.github/actions`, `action.yml`, `action.yaml` | `uses`, `image`, `container` | GitHub Action or OCI Image |
-| **GitLab** | `.gitlab-ci` | `include`, `image`, `ref` | GitLab Repo, Template, or OCI Image |
+| **GitLab** | `.gitlab-ci`, `.gitlab` | `image`, and under `include`: `ref`, `project`, `component`, `remote` | GitLab Repo, CI/CD Component, Remote File, or OCI Image |
 | **Bitbucket** | `bitbucket-pipelines` | `pipe`, `image` | Bitbucket Pipe or OCI Image |
 | **CircleCI** | `.circleci` | `image`, `orbs` | CircleCI Orb or OCI Image |
 | **Azure DevOps**| `azure-pipelines` | `task`, `template`, `image` | Azure Task/Template or OCI Image |
@@ -114,6 +114,18 @@ include:
 ```
 
 When parsing the `ref` key, the parser looks up its sibling nodes in the AST to fetch the `project` key value. This only happens inside an `include:` entry; any other `ref` (for example `needs: [{ project, job, ref }]`, where GitLab looks artifacts up by ref name) is not a dependency and is skipped. It combines them into a virtual dependency format: `my-group/my-project@v1.0.0` with `ref` as the parsing key. This allows the resolver to treat it as a standard repository action.
+
+Other `include:` entries (all of them only directly under `include`, see `is_dependency_context`):
+
+| Entry | Task | Pinned when | `pin` |
+| :--- | :--- | :--- | :--- |
+| `project:` without `ref` | key `project`, no tag | never (it follows the default branch) | warns |
+| `component: host/group/project/name@version` | key `component` | `version` is a full commit SHA | rewrites the version |
+| `remote: https://…`, or the short form `include: 'https://…'` | key `remote`, tag = `integrity` | `integrity` is `sha256-<base64>` | warns |
+
+*   `project` and `remote` tasks are not rewritable (`UpdateTask::is_rewritable`): pinning them means adding a key, which pinner does not do. `set` rejects them.
+*   A component may start with a variable naming the instance (`GITLAB_INSTANCE_VARIABLES`, e.g. `$CI_SERVER_FQDN`). Any other variable, as in `@$CI_COMMIT_SHA`, makes it a templated value, which is skipped.
+*   `local:` and `template:` entries are not reported. Local files are not followed either: pass them with `-w`.
 
 ---
 

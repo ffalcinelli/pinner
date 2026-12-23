@@ -226,7 +226,7 @@ fn is_vettable_entry(entry: &str) -> bool {
     crate::core::is_hash_ref(entry)
         || entry
             .rsplit_once('@')
-            .is_some_and(|(_, h)| crate::core::is_hash_ref(h))
+            .is_some_and(|(_, h)| crate::core::is_hash_ref(h) || crate::core::is_integrity_hash(h))
 }
 
 /// Builds the disk-cache namespace from the configured provider URLs, so cached

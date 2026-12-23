@@ -13,7 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - 🧾 **"Compromised" means malicious code**: Advisories are classified by CWE-506 or a `MAL-` ID. An ordinary injection bug whose description mentions a "malicious" file name is now *vulnerable*, and `scan` no longer adds it to `compromised`.
 
+### Added
+- 🦊 **GitLab components**: `include: component:` references are verified, pinned to a commit SHA (`…/lint@<sha> # 1.10.0`) and upgraded. `~latest`, `1` and `1.2` resolve to the highest matching release. Components on a host other than the configured `--gitlab-url` are reported but not resolved. Files under `.gitlab/` are recognized as GitLab CI.
+
 ### Fixed
+- 🦊 **GitLab includes that `verify` skipped silently**: `project:` without `ref`, `remote:` (also in the short form `include: 'https://…'`) without an `integrity` hash, and `component:` without a commit SHA are now reported as unpinned, so `verify` can newly fail. `pin` warns about the first two, which need a key added by hand.
 - 🎯 **Virtual machines and Dockerfiles are not container images**: `runs: { image: Dockerfile }` in Docker actions, CircleCI `machine: { image: … }` and AppVeyor `image: Visual Studio 2022` were reported as unpinned images that could never be pinned, so `verify` always failed.
 
 ## [0.0.22] - 2026-11-29

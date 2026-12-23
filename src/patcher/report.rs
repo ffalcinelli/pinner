@@ -50,9 +50,15 @@ pub struct VerifyFinding {
 }
 
 impl VerifyFinding {
-    /// The reference as written in the file, or `latest` when none is given.
+    /// The reference as written in the file, or what is used when none is given.
     pub fn reference(&self) -> &str {
-        self.task.current_tag.as_deref().unwrap_or("latest")
+        match (self.task.current_tag.as_deref(), self.task.key.as_str()) {
+            (Some(tag), _) => tag,
+            // The default branch of a GitLab project.
+            (None, "project") => "HEAD",
+            (None, "remote") => "unverified",
+            (None, _) => "latest",
+        }
     }
 
     /// ` (ID-1, ID-2)` when OSV advisories are attached, otherwise empty.
@@ -78,6 +84,14 @@ impl VerifyFinding {
         let action = &self.task.action;
         let reference = self.reference();
         match self.status {
+            VerifyStatus::Unpinned if self.task.key == "project" => format!(
+                "GitLab include of project {} has no `ref`, so it follows the default branch",
+                action
+            ),
+            VerifyStatus::Unpinned if self.task.key == "remote" => format!(
+                "GitLab remote include {} has no valid `integrity` hash, so its content can change",
+                action
+            ),
             VerifyStatus::Unpinned => format!(
                 "Dependency {} is not pinned to an immutable hash (found tag: {})",
                 action, reference

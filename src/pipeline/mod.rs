@@ -210,7 +210,10 @@ impl Pipeline {
     ) -> Vec<String> {
         let mut targets: Vec<CheckTarget> = findings
             .iter()
-            .filter(|f| f.status == VerifyStatus::Pinned && f.task.key != "orbs")
+            .filter(|f| {
+                f.status == VerifyStatus::Pinned
+                    && !matches!(f.task.key.as_str(), "orbs" | "remote")
+            })
             .map(CheckTarget::new)
             .collect();
         targets.sort();
@@ -330,6 +333,14 @@ impl Pipeline {
             return Err(PinnerError::Config(format!(
                 "No occurrences of {} found in the scanned files (the name must match exactly, e.g. actions/checkout)",
                 action
+            )));
+        }
+        if let Some(task) = matching.iter().find(|t| !t.is_rewritable()) {
+            return Err(PinnerError::Config(format!(
+                "GitLab include {} at {}:{} has no version to replace; edit the file to pin it",
+                action,
+                task.path.display(),
+                task.line
             )));
         }
         if let Some(task) = matching

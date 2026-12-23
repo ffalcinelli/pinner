@@ -93,7 +93,7 @@ Domain matching (`ProviderRegistry::route`) is a host prefix, over each provider
 1.  **GitHub** (`ReqwestGithubProvider`): Handles `github.com` references for `uses` and `image` keys, and is the fallback. Short `uses:` names in Forgejo/Gitea workflows also go here, since those runners resolve them against GitHub or a faithful mirror.
 2.  **Azure** (`ReqwestAzureProvider`): Handles `task`. Azure Pipelines does not accept a commit SHA for a task, so every lookup returns a non-fatal `PinnerError::Api`: tasks are reported but never rewritten.
 3.  **Bitbucket** (`ReqwestBitbucketProvider`): Handles `bitbucket.org` references and the `pipe` key. Data Center branch lookups require an exact `displayId` match.
-4.  **GitLab** (`ReqwestGitLabProvider`): Handles `gitlab.com` references and the `include`/`ref` keys. The latest release skips `upcoming_release` entries.
+4.  **GitLab** (`ReqwestGitLabProvider`): Handles `gitlab.com` references and the `include`/`ref`/`component` keys. Components (`host/group/project/name`) are looked up as `group/project`, and only on the configured instance (`ProviderRegistry::component_project`): any other host is a non-fatal error, since the same path there would be a different project. The latest release skips `upcoming_release` entries.
 5.  **Forgejo** (`ReqwestForgejoProvider`): Handles `codeberg.org` references (domain only). Commits are resolved with `git/commits/{ref}` and releases with `releases/latest`.
 6.  **CircleCI** (`ReqwestCircleCiProvider`): Handles CircleCI `orbs` through the GraphQL API. `list_tags` asks for the newest 1000 versions (`VERSION_WINDOW`) and retries with 100 if the API rejects that query. A `429` is reported as a fatal rate limit.
 
@@ -105,7 +105,7 @@ The high-level resolution engine is implemented in `Resolver` (`src/resolver/uni
 
 1.  **Grouping**: Before making any API requests, the resolver groups incoming `UpdateTask`s by `(action, current_tag, key)`. For example, if `actions/checkout@v3` is referenced 15 times, the resolver resolves it exactly once, eliminating duplicate requests.
 2.  **Pin vs. Upgrade**:
-    *   `resolve_pin` hashes mutable references. Images without a tag are pinned as `latest`. Orbs are pinned to a full published version (`resolve_orb_pin`): `@5`/`@5.1` to the newest matching `X.Y.Z`, `@volatile` to the latest release; `dev:` orbs are left alone.
+    *   `resolve_pin` hashes mutable references. Images without a tag are pinned as `latest`. Orbs are pinned to a full published version (`resolve_orb_pin`): `@5`/`@5.1` to the newest matching `X.Y.Z`, `@volatile` to the latest release; `dev:` orbs are left alone. GitLab component versions `~latest`, `1` and `1.2` resolve to the highest matching stable tag (`resolve_component_version`), which becomes the version comment.
     *   `resolve_upgrade` picks a candidate with `select_candidate_tag` (`latest`: latest release; `major`/`minor`: highest tag within the current major or major.minor, never a pre-release unless the current version is one) and applies it only if `is_newer`. `commit` follows the default branch head.
     *   Images re-resolve the tag they track (`UpdateTask::logical_tag()`: version comment or inline `name:tag@digest` tag). A digest-pinned image with no recoverable tag is left alone.
     *   `get_upgrade_candidate` (used by `scan`) shares the same selection without the newer-than check.
