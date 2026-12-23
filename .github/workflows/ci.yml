@@ -69,7 +69,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # Intel, because GitHub has no arm64 macOS runners to spare: `macos-latest`
+        # jobs are cancelled before they start. Switch back once that is resolved.
+        os: [macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
