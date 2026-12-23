@@ -16,6 +16,24 @@ impl ReqwestGithubProvider {
             base: BaseHttpClient::new(base_url, token, "Bearer", "GITHUB_TOKEN")?,
         })
     }
+
+    async fn fetch_tags(&self, action: &DependencyName) -> Result<Vec<Tag>, PinnerError> {
+        let repo = action.repository_path();
+        let url = format!("{}/repos/{}/tags?per_page=100", self.base.base_url, repo);
+        Ok(self
+            .base
+            .get_json_pages(&url, action)
+            .await?
+            .unwrap_or_default())
+    }
+}
+
+/// An entry of the repository tags endpoint.
+#[derive(serde::Deserialize)]
+struct Tag {
+    name: String,
+    /// The tagged commit (annotated tags are already dereferenced).
+    commit: Option<RefResponse>,
 }
 
 #[async_trait]
@@ -53,19 +71,26 @@ impl RemoteProvider for ReqwestGithubProvider {
         action: &DependencyName,
         _key: &str,
     ) -> Result<Vec<String>, PinnerError> {
-        #[derive(serde::Deserialize)]
-        struct Tag {
-            name: String,
-        }
-
-        let repo = action.repository_path();
-        let url = format!("{}/repos/{}/tags?per_page=100", self.base.base_url, repo);
-        let tags: Vec<Tag> = self
-            .base
-            .get_json_pages(&url, action)
-            .await?
-            .unwrap_or_default();
+        let tags = self.fetch_tags(action).await?;
         Ok(tags.into_iter().map(|t| t.name).collect())
+    }
+
+    async fn tags_for_commit(
+        &self,
+        action: &DependencyName,
+        sha: &str,
+        _key: &str,
+    ) -> Result<Vec<String>, PinnerError> {
+        let tags = self.fetch_tags(action).await?;
+        Ok(tags
+            .into_iter()
+            .filter(|t| {
+                t.commit
+                    .as_ref()
+                    .is_some_and(|c| c.sha.eq_ignore_ascii_case(sha))
+            })
+            .map(|t| t.name)
+            .collect())
     }
 
     async fn get_default_branch(
@@ -139,5 +164,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tag, "v1.2.3");
+    }
+
+    #[tokio::test]
+    async fn test_tags_for_commit_reaches_github_through_every_layer() {
+        use crate::resolver::provider::{CachedProvider, UnifiedProvider, UnifiedProviderConfig};
+        use std::time::Duration;
+
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("GET", "/repos/o/r/tags?per_page=100")
+            .with_status(200)
+            .with_body(
+                r#"[{"name":"v1","commit":{"sha":"abc"}},
+                    {"name":"v0.9.0","commit":{"sha":"def"}},
+                    {"name":"v1.2.0","commit":{"sha":"ABC"}}]"#,
+            )
+            .create_async()
+            .await;
+
+        let unified = UnifiedProvider::new(UnifiedProviderConfig {
+            github_url: server.url(),
+            ..Default::default()
+        })
+        .unwrap();
+        let cached = CachedProvider::new(unified, None, false, Duration::from_secs(60));
+        // A subdirectory action and an explicit host both name the repository `o/r`.
+        for action in ["o/r/sub", "github.com/o/r"] {
+            let tags = cached
+                .tags_for_commit(&DependencyName::from(action), "abc", "uses")
+                .await
+                .unwrap();
+            assert_eq!(tags, vec!["v1", "v1.2.0"]);
+        }
     }
 }

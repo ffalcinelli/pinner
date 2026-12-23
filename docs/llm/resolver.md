@@ -16,11 +16,12 @@ Used for action/template repository resolution (e.g., GitHub, GitLab):
 *   `get_latest_release`: Discovers the latest official release version tag.
 *   `list_tags`: Lists all tags associated with the repository.
 *   `get_default_branch`: Identifies the primary branch name (e.g., `main` or `master`).
+*   `tags_for_commit`: Lists the tags pointing at a commit (GitHub only; empty by default).
 
 ### 2. `RegistryProvider` (`src/resolver/registry.rs`)
 Used for OCI container image resolution:
 *   `resolve_digest`: Maps an image tag (e.g., `ubuntu:latest`) to its SHA-256 digest (`sha256:abc...`).
-*   `verify_provenance`: Checks for a cosign signature manifest (`sha256-<hex>.sig`). `Ok(false)` means *unsigned*, which callers report as a warning, never as compromised.
+*   `verify_provenance`: Checks that a cosign signature is attached to an image, without validating it. It tries the `sha256-<hex>.sig` tag, the OCI 1.1 referrers API, then the `sha256-<hex>` fallback tag (GHCR has no referrers API). Referrers count only if they are Sigstore bundles with the `cosign/sign` predicate, so attestations are not mistaken for signatures. A `404` means no signature; other failures are errors. `Ok(false)` means *unsigned*, which callers report as a warning, never as compromised.
 
 ### HTTP Error Classification (`BaseHttpClient::handle_error`)
 The GitHub, GitLab and Forgejo providers share `BaseHttpClient`, which records the provider's token variable (`GITHUB_TOKEN`, `GITLAB_TOKEN`, `FORGEJO_TOKEN`) and whether a token is actually sent (blank tokens, and tokens that are not valid header values, count as no token):
@@ -92,7 +93,7 @@ Domain matching (`ProviderRegistry::route`) is a host prefix, over each provider
 1.  **GitHub** (`ReqwestGithubProvider`): Handles `github.com` references for `uses` and `image` keys, and is the fallback. Short `uses:` names in Forgejo/Gitea workflows also go here, since those runners resolve them against GitHub or a faithful mirror.
 2.  **Azure** (`ReqwestAzureProvider`): Handles `task`. Azure Pipelines does not accept a commit SHA for a task, so every lookup returns a non-fatal `PinnerError::Api`: tasks are reported but never rewritten.
 3.  **Bitbucket** (`ReqwestBitbucketProvider`): Handles `bitbucket.org` references and the `pipe` key. Data Center branch lookups require an exact `displayId` match.
-4.  **GitLab** (`ReqwestGitLabProvider`): Handles `gitlab.com` references and the `include`/`ref` keys. The latest release skips `upcoming_release` entries.
+4.  **GitLab** (`ReqwestGitLabProvider`): Handles `gitlab.com` references and the `include`/`ref`/`component` keys. Components (`host/group/project/name`) are looked up as `group/project`, and only on the configured instance (`ProviderRegistry::component_project`): any other host is a non-fatal error, since the same path there would be a different project. The latest release skips `upcoming_release` entries.
 5.  **Forgejo** (`ReqwestForgejoProvider`): Handles `codeberg.org` references (domain only). Commits are resolved with `git/commits/{ref}` and releases with `releases/latest`.
 6.  **CircleCI** (`ReqwestCircleCiProvider`): Handles CircleCI `orbs` through the GraphQL API. `list_tags` asks for the newest 1000 versions (`VERSION_WINDOW`) and retries with 100 if the API rejects that query. A `429` is reported as a fatal rate limit.
 
@@ -104,7 +105,7 @@ The high-level resolution engine is implemented in `Resolver` (`src/resolver/uni
 
 1.  **Grouping**: Before making any API requests, the resolver groups incoming `UpdateTask`s by `(action, current_tag, key)`. For example, if `actions/checkout@v3` is referenced 15 times, the resolver resolves it exactly once, eliminating duplicate requests.
 2.  **Pin vs. Upgrade**:
-    *   `resolve_pin` hashes mutable references. Images without a tag are pinned as `latest`. Orbs are pinned to a full published version (`resolve_orb_pin`): `@5`/`@5.1` to the newest matching `X.Y.Z`, `@volatile` to the latest release; `dev:` orbs are left alone.
+    *   `resolve_pin` hashes mutable references. Images without a tag are pinned as `latest`. Orbs are pinned to a full published version (`resolve_orb_pin`): `@5`/`@5.1` to the newest matching `X.Y.Z`, `@volatile` to the latest release; `dev:` orbs are left alone. GitLab component versions `~latest`, `1` and `1.2` resolve to the highest matching stable tag (`resolve_component_version`), which becomes the version comment.
     *   `resolve_upgrade` picks a candidate with `select_candidate_tag` (`latest`: latest release; `major`/`minor`: highest tag within the current major or major.minor, never a pre-release unless the current version is one) and applies it only if `is_newer`. `commit` follows the default branch head.
     *   Images re-resolve the tag they track (`UpdateTask::logical_tag()`: version comment or inline `name:tag@digest` tag). A digest-pinned image with no recoverable tag is left alone.
     *   `get_upgrade_candidate` (used by `scan`) shares the same selection without the newer-than check.
@@ -119,6 +120,9 @@ The high-level resolution engine is implemented in `Resolver` (`src/resolver/uni
 
 In addition to resolving references, `pinner` integrates with security auditing databases:
 - **OSV Vulnerability Check**: The `OsvClient` (`src/resolver/osv.rs`) queries the OpenSSF OSV (Open Source Vulnerability) database to check if a resolved commit SHA contains known vulnerabilities or has been flagged as compromised.
-- **Vulnerability Checks during Verification & Scanning**: Used by the `verify` command (with `--check-osv`, also available via GitHub Action `check-osv: true`) and the `scan` command to flag and blacklist compromised hashes. Both use the shared `assess_osv_response` / `OsvClient::assess_commit`, which returns an `OsvAssessment`. Its `OsvVerdict` is `Compromised` for `MAL-` advisories or ones mentioning malicious/backdoor/hijacked/exfiltrating code, `Vulnerable` for any other advisory, and `Clean` otherwise. The OSV client sends a `pinner` user-agent and uses the standard retry policy. In `scan`, a failed lookup is reported as a warning and the reference is neither vetted nor blacklisted. In `verify --check-osv`, a failed lookup (and, in strict mode, a failed signature lookup) is listed in `VerificationResult::unchecked`, which makes verification fail.
+- **Two lookups per action** (`Resolver::assess_dependency`): OSV does not index GitHub Actions advisories by commit; even the commit behind CVE-2025-30066 returns nothing. So besides `query_commit`, `uses:` references to GitHub (`DependencyName::github_repository`) are looked up with `query_package`. It asks for the name as written and in lowercase, because OSV names are case-sensitive, follows `next_page_token`, and skips withdrawn advisories.
+- **Version matching** (`src/core/version.rs`): OSV does not evaluate versions for this ecosystem, so `OsvPackageAdvisory::applies_to` does. Only when a repository has advisories, `known_versions` picks the version of the commit: exact release tags on it (`RemoteProvider::tags_for_commit`), then an exact version comment, then partial ones. Moving tags are ignored once an exact one is known. A partial version such as `v4` is a span: `Affected` if fully inside a range, `NotAffected` if disjoint, otherwise `Unknown`. If no advisory applies but one is `Unknown`, `assess_dependency` returns an error, which `verify` lists as unchecked.
+- **`tags_for_commit`** has a default that returns no tags. Only GitHub implements it; `CachedProvider` and `UnifiedProvider` must forward it.
+- **Vulnerability Checks during Verification & Scanning**: Used by the `verify` command (with `--check-osv`, also available via GitHub Action `check-osv: true`) and the `scan` command to flag and blacklist compromised hashes. Both use the shared `Resolver::assess_dependency`, which returns an `OsvAssessment`. Its `OsvVerdict` is `Compromised` for `MAL-` advisories and those classified as CWE-506 (embedded malicious code), `Vulnerable` for any other advisory, and `Clean` otherwise. Only advisories without CWE identifiers are classified by keywords in their text (malicious, backdoor, hijacked, …). The OSV client sends a `pinner` user-agent and uses the standard retry policy. In `scan`, a failed lookup is reported as a warning and the reference is neither vetted nor blacklisted. In `verify --check-osv`, a failed lookup (and, in strict mode, a failed signature lookup) is listed in `VerificationResult::unchecked`, which makes verification fail.
 
 

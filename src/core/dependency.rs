@@ -26,6 +26,8 @@ pub enum CiProvider {
     Tekton,
     /// Kubernetes manifest (`image`).
     Kubernetes,
+    /// AppVeyor (no pinnable references: its `image` names a build VM).
+    AppVeyor,
     /// Fallback for unknown or generic YAML files.
     #[default]
     Unknown,
@@ -69,6 +71,26 @@ impl DependencyName {
             let len = owner.len() + 1 + repo.len();
             &trimmed[..len]
         }
+    }
+
+    /// Returns `owner/repo` if this `uses:` reference names a GitHub repository,
+    /// either in the short form (`actions/checkout`) or with a `github.com` host.
+    ///
+    /// Images, local paths and references to other hosts yield `None`.
+    pub fn github_repository(&self) -> Option<&str> {
+        if self.is_docker() {
+            return None;
+        }
+        let name = self.0.as_str();
+        let name = name.strip_prefix("https://").unwrap_or(name);
+        let name = name.strip_prefix("github.com/").unwrap_or(name);
+        let (owner, rest) = name.split_once('/')?;
+        let repo = rest.split('/').next()?;
+        // GitHub owners never contain dots or colons, but host names do.
+        if owner.is_empty() || repo.is_empty() || owner.contains(['.', ':']) {
+            return None;
+        }
+        Some(&name[..owner.len() + 1 + repo.len()])
     }
 }
 
@@ -175,13 +197,41 @@ pub fn orb_version_matches(prefix: &str, version: &str) -> bool {
                 .is_some_and(|rest| rest.starts_with('.')))
 }
 
+/// GitLab variables naming the instance a pipeline runs on, as used at the start of
+/// `include: component:` references (`$CI_SERVER_FQDN/group/project/name@1.0`).
+pub const GITLAB_INSTANCE_VARIABLES: [&str; 4] = [
+    "$CI_SERVER_FQDN",
+    "${CI_SERVER_FQDN}",
+    "$CI_SERVER_HOST",
+    "${CI_SERVER_HOST}",
+];
+
+/// Returns true if `s` is a `sha256-<base64>` hash, as used by the `integrity` key of
+/// GitLab `include: remote:` entries. GitLab rejects a file that does not match.
+pub fn is_integrity_hash(s: &str) -> bool {
+    s.strip_prefix("sha256-").is_some_and(|b64| {
+        // 32 bytes are 43 Base64 characters plus one of padding.
+        b64.len() == 44
+            && b64.ends_with('=')
+            && b64[..43]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    })
+}
+
 /// Returns true if `tag` is an immutable reference for a dependency declared under `key`.
 ///
 /// Git SHAs and full OCI digests are always immutable. A CircleCI orb is immutable
 /// only at a full published version (`5.1.0`): partial versions (`5`, `5.1`) float
-/// to the newest matching release, and `volatile` and `dev:*` orbs are mutable.
+/// to the newest matching release, and `volatile` and `dev:*` orbs are mutable. A
+/// GitLab remote include is immutable only with an `integrity` hash.
 pub fn is_immutable_ref(tag: &str, key: &str) -> bool {
-    is_git_sha(tag) || is_oci_digest(tag) || (key == "orbs" && is_full_version(tag))
+    match key {
+        // A remote file is fixed only by a hash of its content, whatever its URL says.
+        "remote" => is_integrity_hash(tag),
+        "orbs" if is_full_version(tag) => true,
+        _ => is_git_sha(tag) || is_oci_digest(tag),
+    }
 }
 
 /// Represents a Git branch name.
@@ -274,5 +324,43 @@ mod tests {
         assert!(!orb_version_matches("5", "52.0.0"));
         assert!(!orb_version_matches("5", "6.0.0"));
         assert!(!orb_version_matches("5", "5.2"));
+    }
+
+    #[test]
+    fn test_github_repository() {
+        let repo = |s: &str| {
+            DependencyName::from(s)
+                .github_repository()
+                .map(String::from)
+        };
+        assert_eq!(
+            repo("actions/checkout").as_deref(),
+            Some("actions/checkout")
+        );
+        assert_eq!(
+            repo("github/codeql-action/init").as_deref(),
+            Some("github/codeql-action")
+        );
+        assert_eq!(repo("https://github.com/o/r").as_deref(), Some("o/r"));
+        for other in [
+            "docker://ghcr.io/o/r",
+            "https://codeberg.org/o/r",
+            "git.example.com/o/r",
+            "localhost:3000/o/r",
+            "checkout",
+        ] {
+            assert_eq!(repo(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_remote_includes_are_immutable_only_with_integrity() {
+        let hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        assert!(is_immutable_ref(hash, "remote"));
+        assert!(!is_immutable_ref(hash, "image"));
+        for bad in ["sha256-", "sha256-abc=", "sha512-47DE", "v1"] {
+            assert!(!is_immutable_ref(bad, "remote"), "{bad}");
+        }
+        assert!(!is_immutable_ref(&"a".repeat(40), "remote"));
     }
 }

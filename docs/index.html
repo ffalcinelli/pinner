@@ -16,7 +16,7 @@
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://ffalcinelli.github.io/pinner/index.html">
     <meta property="og:title" content="Pinner - Secure CI/CD Workflows with Immutable Hashes">
-    <meta property="og:description" content="Protect workflows and Docker images against supply chain attacks. Auto-resolve tags to commit SHAs with Sigstore verification, OSV vulnerability scanning, and caching.">
+    <meta property="og:description" content="Protect workflows and Docker images against supply chain attacks. Auto-resolve tags to commit SHAs with cosign signature detection, OSV vulnerability scanning, and caching.">
     <meta property="og:image" content="https://ffalcinelli.github.io/pinner/favicon.svg">
 
     <!-- Twitter -->
@@ -142,9 +142,9 @@
                 <div class="w-12 h-12 bg-emerald-500/10 rounded-lg flex items-center justify-center mb-6">
                     <i class="fas fa-shield-halved text-emerald-400 text-xl"></i>
                 </div>
-                <h3 class="text-xl font-bold text-white mb-4">Cosign Provenance</h3>
+                <h3 class="text-xl font-bold text-white mb-4">Cosign Signatures</h3>
                 <p class="text-gray-400 leading-relaxed text-sm">
-                    Supports OCI registry image pinning, Docker credential lookups via desktop helpers, and performs automated structural Sigstore/Cosign provenance and signature checks.
+                    Supports OCI registry image pinning, Docker credential lookups via desktop helpers, and checks whether images carry a cosign signature.
                 </p>
             </div>
             <div class="card p-8 rounded-2xl hover:border-red-500/50">

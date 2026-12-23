@@ -59,6 +59,19 @@ pub trait RemoteProvider: Send + Sync {
         action: &DependencyName,
         key: &str,
     ) -> Result<BranchName, PinnerError>;
+
+    /// Returns the tags that currently point at the commit `sha`.
+    ///
+    /// The default is an empty list, for providers that cannot look this up.
+    /// Decorators and facades must forward the call, or the result is lost.
+    async fn tags_for_commit(
+        &self,
+        _action: &DependencyName,
+        _sha: &str,
+        _key: &str,
+    ) -> Result<Vec<String>, PinnerError> {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +153,7 @@ mod tests {
     fn test_empty_registry_routes_to_an_error() {
         let registry = ProviderRegistry {
             providers: Vec::new(),
+            component_host: None,
         };
         assert!(registry
             .get_provider("uses", &DependencyName::from("o/r"))
@@ -1422,5 +1436,38 @@ mod tests {
         // Decode legacy cache entry (no timestamp prefix) should return None
         let decoded_legacy = decode_cached_value(b"legacy_raw_value", Duration::from_secs(3600));
         assert_eq!(decoded_legacy, None);
+    }
+
+    #[test]
+    fn test_component_routing_stays_on_the_configured_instance() {
+        let registry = ProviderRegistry::new(UnifiedProviderConfig {
+            gitlab_url: "https://gitlab.example.com:8443".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let route = |name: &str| {
+            registry
+                .route("component", &DependencyName::from(name))
+                .map(|(_, info, project)| (info.variant.clone(), project.0))
+        };
+        for host in [
+            "$CI_SERVER_FQDN",
+            "${CI_SERVER_HOST}",
+            "gitlab.example.com:8443",
+        ] {
+            assert_eq!(
+                route(&format!("{host}/group/sub/project/name")).unwrap(),
+                ("GitLab".into(), "group/sub/project".into())
+            );
+        }
+        // Another instance: the same path here is a different project.
+        let err = route("gitlab.com/group/project/name").unwrap_err();
+        assert!(
+            err.to_string().contains("not the configured GitLab"),
+            "{err}"
+        );
+        assert!(!err.is_fatal());
+        assert!(route("$CI_SERVER_FQDN/project/name").is_err());
+        assert!(route("name").is_err());
     }
 }

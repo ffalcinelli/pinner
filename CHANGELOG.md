@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- 🔒 **`--check-osv` finds hijacked and vulnerable actions**: Pinner asked OSV only about commits, but OSV lists GitHub Actions advisories by repository and version. Even the malicious `tj-actions/changed-files` commit of CVE-2025-30066 was reported as clean. `verify --check-osv` and `scan` now also look up the repository's advisories and match them against the version of the pinned commit, taken from its release tag or version comment. `verify` can therefore newly fail for actions with known advisories. If an advisory may apply but the version cannot be determined, the reference is reported as *unchecked* and fails; use an exact comment (`# v1.2.3`) or add the hash to `vetted`. The `owner/repo` names of your actions are now sent to OSV.
+
+### Changed
+- 🧾 **"Compromised" means malicious code**: Advisories are classified by CWE-506 or a `MAL-` ID. An ordinary injection bug whose description mentions a "malicious" file name is now *vulnerable*, and `scan` no longer adds it to `compromised`.
+- 🛠️ **Dependency Bumps**: Upgraded `tree-sitter` to `0.27.3`, `toml` to `1.2.3`, `toml_edit` to `0.25.21`, `similar` to `3.3.0`, and refreshed transitive dependencies, which removes the unmaintained `pin-utils`. The minimum Rust version stays at 1.90.
+
+### Added
+- 🦊 **GitLab components**: `include: component:` references are verified, pinned to a commit SHA (`…/lint@<sha> # 1.10.0`) and upgraded. `~latest`, `1` and `1.2` resolve to the highest matching release. Components on a host other than the configured `--gitlab-url` are reported but not resolved. Files under `.gitlab/` are recognized as GitLab CI.
+
+### Fixed
+- 🦊 **GitLab includes that `verify` skipped silently**: `project:` without `ref`, `remote:` (also in the short form `include: 'https://…'`) without an `integrity` hash, and `component:` without a commit SHA are now reported as unpinned, so `verify` can newly fail. `pin` warns about the first two, which need a key added by hand.
+- 🔏 **Images signed with cosign 3 are no longer reported as unsigned**: Cosign 3 stores signatures as OCI referrers instead of a `.sig` tag, so such images failed `verify --check-osv --strict`. All locations are now checked. The documentation no longer calls this "signature verification": pinner checks that a signature exists, not who made it.
+- 🧾 **SBOM package URLs**: Images use valid `pkg:oci` URLs (digest as version, tag and registry as qualifiers), action subdirectories are subpaths, and GitLab, Codeberg and self-hosted repositories use `pkg:git` instead of `pkg:github`. Orbs, Azure tasks and remote files no longer get an invented URL. Repeated dependencies are listed once.
+- 🎯 **Virtual machines and Dockerfiles are not container images**: `runs: { image: Dockerfile }` in Docker actions, CircleCI `machine: { image: … }` and AppVeyor `image: Visual Studio 2022` were reported as unpinned images that could never be pinned, so `verify` always failed.
+
 ## [0.0.22] - 2026-11-29
 
 ### Security

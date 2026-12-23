@@ -62,6 +62,13 @@ impl UpdateTask {
         self.action.is_docker() || is_image_key(&self.key)
     }
 
+    /// Returns true if pinning this dependency only changes its value. GitLab
+    /// `project:` includes without a `ref` and `remote:` includes are pinned by adding
+    /// a key next to them instead, which pinner reports but does not do.
+    pub fn is_rewritable(&self) -> bool {
+        !matches!(self.key.as_str(), "project" | "remote")
+    }
+
     /// Returns the logical tag of this dependency.
     /// If the current tag is a commit SHA or a Docker digest, it attempts to
     /// extract the tag from a trailing version comment (e.g., `# v1.2.3`).

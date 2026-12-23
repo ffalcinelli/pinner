@@ -29,6 +29,7 @@ impl CiProvider {
             (".forgejo/workflows", CiProvider::Forgejo),
             (".gitea/workflows", CiProvider::Gitea),
             (".gitlab-ci", CiProvider::GitLab),
+            (".gitlab", CiProvider::GitLab),
             ("bitbucket-pipelines", CiProvider::Bitbucket),
             (".circleci", CiProvider::CircleCI),
             ("azure-pipelines", CiProvider::AzureDevOps),
@@ -61,6 +62,12 @@ impl CiProvider {
             if file_name == "action.yml" || file_name == "action.yaml" {
                 return CiProvider::GitHub;
             }
+            if matches!(
+                file_name.trim_start_matches('.'),
+                "appveyor.yml" | "appveyor.yaml"
+            ) {
+                return CiProvider::AppVeyor;
+            }
             if file_name == "pod.yaml"
                 || file_name == "pod.yml"
                 || file_name == "deployment.yaml"
@@ -91,7 +98,10 @@ impl CiProvider {
             CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea => {
                 matches!(key, "uses" | "image" | "container")
             }
-            CiProvider::GitLab => matches!(key, "include" | "image" | "ref"),
+            CiProvider::GitLab => matches!(
+                key,
+                "include" | "image" | "ref" | "project" | "component" | "remote"
+            ),
             CiProvider::Bitbucket => matches!(key, "pipe" | "image"),
             // CircleCI support includes Docker Images (e.g. cimg/*) and Orbs.
             CiProvider::CircleCI => matches!(key, "image" | "orbs"),
@@ -101,6 +111,7 @@ impl CiProvider {
             CiProvider::AwsCodeBuild => matches!(key, "image"),
             CiProvider::Tekton => matches!(key, "bundle" | "image"),
             CiProvider::Kubernetes => matches!(key, "image"),
+            CiProvider::AppVeyor => false,
             // Without a known provider, only keys that are unambiguous dependency
             // references are considered; `ref`, `task` or `template` are too generic.
             CiProvider::Unknown => {
@@ -110,6 +121,29 @@ impl CiProvider {
                 )
             }
         }
+    }
+}
+
+/// Returns true for providers using the GitHub Actions workflow syntax.
+fn is_github_like(provider: CiProvider) -> bool {
+    matches!(
+        provider,
+        CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea
+    )
+}
+
+/// Returns false if `key` does not declare a dependency when nested under `context`,
+/// the key of the nearest enclosing mapping pair.
+fn is_dependency_context(provider: CiProvider, context: Option<&str>, key: &str) -> bool {
+    match context {
+        // Step inputs (`with: { image: … }`) are parameters of the action, not
+        // dependencies of the workflow.
+        Some("with") => !is_github_like(provider),
+        // `machine: { image: ubuntu-2204:current }` names a CircleCI VM image.
+        Some("machine") => !(provider == CiProvider::CircleCI && key == "image"),
+        // GitLab uses these keys elsewhere too, e.g. `trigger: { project: … }`.
+        _ if matches!(key, "project" | "component" | "remote") => context == Some("include"),
+        _ => true,
     }
 }
 
@@ -145,7 +179,7 @@ static USES_QUERY: LazyLock<Result<Query, String>> = LazyLock::new(|| {
             (plain_scalar (string_scalar) @key)
           ]
           value: (_) @value
-          (#match? @key "^[\"']?(uses|pipe|image|include|ref|task|template|bundle|container)[\"']?$"))
+          (#match? @key "^[\"']?(uses|pipe|image|include|project|component|remote|ref|task|template|bundle|container)[\"']?$"))
 
         (flow_pair
           key: (flow_node [
@@ -154,7 +188,7 @@ static USES_QUERY: LazyLock<Result<Query, String>> = LazyLock::new(|| {
             (single_quote_scalar) @key
           ])
           value: (_) @value
-          (#match? @key "^[\"']?(uses|pipe|image|include|ref|task|template|bundle|container)[\"']?$"))
+          (#match? @key "^[\"']?(uses|pipe|image|include|project|component|remote|ref|task|template|bundle|container)[\"']?$"))
 
         ; Capture CircleCI Orbs which have a nested structure: orbs -> name -> value.
         (block_mapping_pair
@@ -264,13 +298,53 @@ fn resolve_gitlab_project(v_node: Node, content: &[u8]) -> Option<String> {
     if parent_key(parent_pair, content).as_deref() != Some("include") {
         return None;
     }
-    let mapping = parent_pair.parent()?;
+    sibling_value(parent_pair, content, "project")
+}
+
+/// Returns the scalar value of the `key` entry in the mapping that contains `pair`.
+fn sibling_value(pair: Node, content: &[u8], key: &str) -> Option<String> {
+    let mapping = pair.parent()?;
     let mut cursor = mapping.walk();
-    let project_pair = mapping
+    let sibling = mapping
         .named_children(&mut cursor)
-        .find(|c| is_pair(c) && pair_key(*c, content).as_deref() == Some("project"))?;
-    let value = scalar_value(project_pair.child_by_field_name("value")?)?;
+        .find(|c| is_pair(c) && pair_key(*c, content).as_deref() == Some(key))?;
+    let value = scalar_value(sibling.child_by_field_name("value")?)?;
     Some(unquote(value.utf8_text(content).unwrap_or("")))
+}
+
+/// Returns the remote files included in the short form, `include: 'https://…'` or
+/// `include: ['https://…']`. Other scalars are paths in the same repository.
+fn short_form_remotes<'a>(value: Node<'a>, content: &[u8]) -> Vec<Node<'a>> {
+    let mut found = Vec::new();
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        if let Some(scalar) = scalar_value(node) {
+            let text = unquote(scalar.utf8_text(content).unwrap_or(""));
+            if is_http_url(&text) {
+                found.push(scalar);
+            }
+        } else if matches!(
+            node.kind(),
+            "block_node" | "flow_node" | "block_sequence" | "block_sequence_item" | "flow_sequence"
+        ) {
+            let mut cursor = node.walk();
+            stack.extend(node.named_children(&mut cursor));
+        }
+    }
+    found
+}
+
+fn is_http_url(s: &str) -> bool {
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+/// Strips the GitLab variable naming the current instance from a component path.
+/// Such a reference is static, unlike other values containing variables.
+fn strip_instance_variable(component: &str) -> &str {
+    crate::core::GITLAB_INSTANCE_VARIABLES
+        .iter()
+        .find_map(|var| component.strip_prefix(var)?.strip_prefix('/'))
+        .unwrap_or(component)
 }
 
 /// Dependencies to skip, compiled once per scan.
@@ -365,25 +439,31 @@ pub fn find_tasks_with(
     // We keep track of the last value found to associate it with a potential comment
     // on the same line. Because tree-sitter queries can return captures in sequence,
     // we "buffer" the value until we see if a comment follows it on the same line.
-    let mut last_value: Option<(usize, usize, String, Point, String)> = None;
+    let mut last_value: Option<BufferedValue> = None;
 
     // Turns a buffered value (and its same-line comment, if any) into a task.
-    let flush = |buffered: (usize, usize, String, Point, String),
-                 comment: Option<String>,
-                 results: &mut Vec<UpdateTask>| {
-        let (start, end, value, pos, key) = buffered;
-        let line = pos.row + 1;
-        let position = Position {
-            start,
-            end,
-            line,
-            column: pos.column + 1,
+    let flush =
+        |buffered: BufferedValue, comment: Option<String>, results: &mut Vec<UpdateTask>| {
+            let BufferedValue {
+                start,
+                end,
+                value,
+                integrity,
+                pos,
+                key,
+            } = buffered;
+            let line = pos.row + 1;
+            let position = Position {
+                start,
+                end,
+                line,
+                column: pos.column + 1,
+            };
+            if let Some(mut task) = create_task(ctx, position, value, integrity, comment, key) {
+                task.preceding_comments = collect_preceding_comments(&comment_rows, line);
+                results.push(task);
+            }
         };
-        if let Some(mut task) = create_task(ctx, position, value, comment, key) {
-            task.preceding_comments = collect_preceding_comments(&comment_rows, line);
-            results.push(task);
-        }
-    };
 
     while let Some(m) = matches.next() {
         let mut current_key = String::new();
@@ -401,18 +481,23 @@ pub fn find_tasks_with(
                     flush(buffered, None, &mut results);
                 }
 
-                // GitHub step inputs (`with: { image: … }`) are parameters of the
-                // action, not dependencies of the workflow.
-                if matches!(
-                    provider,
-                    CiProvider::GitHub | CiProvider::Forgejo | CiProvider::Gitea
-                ) && cap
-                    .node
-                    .parent()
-                    .and_then(|pair| parent_key(pair, content))
-                    .as_deref()
-                    == Some("with")
-                {
+                let context = cap.node.parent().and_then(|pair| parent_key(pair, content));
+                if !is_dependency_context(provider, context.as_deref(), &current_key) {
+                    continue;
+                }
+
+                if provider == CiProvider::GitLab && current_key == "include" {
+                    for remote in short_form_remotes(cap.node, content) {
+                        let buffered = BufferedValue {
+                            start: remote.start_byte(),
+                            end: remote.end_byte(),
+                            value: unquote(remote.utf8_text(content).unwrap_or("")),
+                            integrity: None,
+                            pos: remote.start_position(),
+                            key: "remote".to_string(),
+                        };
+                        flush(buffered, None, &mut results);
+                    }
                     continue;
                 }
 
@@ -430,6 +515,16 @@ pub fn find_tasks_with(
                 };
                 let mut val = unquote(v_node.utf8_text(content).unwrap_or(""));
 
+                // A Docker action's `runs.image` is a path to a Dockerfile unless it
+                // names an image explicitly.
+                if is_github_like(provider)
+                    && context.as_deref() == Some("runs")
+                    && current_key == "image"
+                    && !val.starts_with("docker://")
+                {
+                    continue;
+                }
+
                 // GitLab special case: combine 'project' and 'ref' into a single virtual dependency.
                 if current_key == "ref" {
                     match resolve_gitlab_project(cap.node, content) {
@@ -438,17 +533,29 @@ pub fn find_tasks_with(
                     }
                 }
 
-                last_value = Some((
-                    v_node.start_byte(),
-                    v_node.end_byte(),
-                    val,
-                    v_node.start_position(),
-                    current_key.clone(),
-                ));
+                let pair = cap.node.parent();
+                // With a `ref`, the `ref` value stands for the include (see above).
+                if current_key == "project"
+                    && pair.is_some_and(|p| sibling_value(p, content, "ref").is_some())
+                {
+                    continue;
+                }
+                let integrity = (current_key == "remote")
+                    .then(|| sibling_value(pair?, content, "integrity"))
+                    .flatten();
+
+                last_value = Some(BufferedValue {
+                    start: v_node.start_byte(),
+                    end: v_node.end_byte(),
+                    value: val,
+                    integrity,
+                    pos: v_node.start_position(),
+                    key: current_key.clone(),
+                });
             } else if Some(cap.index) == comment_idx {
                 if let Some(buffered) = last_value.take() {
                     // Only a comment on the same line as the value belongs to it.
-                    let comment = (cap.node.start_position().row == buffered.3.row)
+                    let comment = (cap.node.start_position().row == buffered.pos.row)
                         .then(|| cap.node.utf8_text(content).unwrap_or("").to_string());
                     flush(buffered, comment, &mut results);
                 }
@@ -459,6 +566,8 @@ pub fn find_tasks_with(
     if let Some(buffered) = last_value {
         flush(buffered, None, &mut results);
     }
+    // Short-form includes are found ahead of the entries around them.
+    results.sort_by_key(|t| t.start);
     Ok(results)
 }
 
@@ -520,6 +629,17 @@ struct FileContext<'a> {
     ignore_list: &'a IgnoreList,
 }
 
+/// A dependency value waiting for the comment that may follow it on its line.
+struct BufferedValue {
+    start: usize,
+    end: usize,
+    value: String,
+    /// The `integrity` hash next to a GitLab `remote` include.
+    integrity: Option<String>,
+    pos: Point,
+    key: String,
+}
+
 struct Position {
     start: usize,
     end: usize,
@@ -531,10 +651,11 @@ fn create_task(
     ctx: FileContext,
     pos: Position,
     value: String,
+    integrity: Option<String>,
     comment: Option<String>,
     key: String,
 ) -> Option<UpdateTask> {
-    // `include:` is only matched to reach its `ref` (see `resolve_gitlab_project`).
+    // `include:` is only matched for its short form (see `short_form_remotes`).
     if key == "include" || key == "template" {
         return None;
     }
@@ -548,11 +669,19 @@ fn create_task(
     }
     // Templated values (`${{ matrix.image }}`, `$CI_REGISTRY_IMAGE`, `{{ .Values.image }}`)
     // are resolved by the CI system at run time and cannot be pinned statically.
-    if value.contains(['$', '{', '}']) {
+    let static_part = if key == "component" {
+        strip_instance_variable(&value)
+    } else {
+        value.as_str()
+    };
+    if static_part.contains(['$', '{', '}']) {
         return None;
     }
 
-    let (action_part, tag) = if let Some((a, t)) = value.split_once('@') {
+    let (action_part, tag) = if matches!(key.as_str(), "project" | "remote") {
+        // Neither carries a version of its own, and a URL may contain `@` or `:`.
+        (value.as_str(), integrity.as_deref())
+    } else if let Some((a, t)) = value.split_once('@') {
         (a, Some(t))
     } else {
         let is_docker = value.starts_with("docker://");
@@ -977,6 +1106,37 @@ job:
     }
 
     #[test]
+    fn test_docker_action_image_is_a_dockerfile_unless_prefixed() {
+        let action = |image: &str| format!("runs:\n  using: docker\n  image: {image}\n");
+        for path in ["Dockerfile", "'Dockerfile'", "../docker/Dockerfile.ci"] {
+            let tasks = scan(".github/actions/x/action.yml", &action(path));
+            assert!(tasks.is_empty(), "{path}: {tasks:?}");
+        }
+        let tasks = scan("action.yml", &action("docker://alpine:3.20"));
+        assert_eq!(
+            names(&tasks),
+            vec![("docker://alpine".into(), Some("3.20".into()))]
+        );
+    }
+
+    #[test]
+    fn test_circleci_machine_image_is_not_a_container() {
+        let yaml = "executors:\n  vm:\n    machine:\n      image: ubuntu-2204:current\njobs:\n  a:\n    machine: { image: windows-server-2022-gui:current }\n  b:\n    docker:\n      - image: cimg/base:2024.01\n";
+        let tasks = scan(".circleci/config.yml", yaml);
+        assert_eq!(
+            names(&tasks),
+            vec![("cimg/base".into(), Some("2024.01".into()))]
+        );
+    }
+
+    #[test]
+    fn test_appveyor_image_is_a_vm() {
+        for path in ["appveyor.yml", ".appveyor.yml"] {
+            assert!(scan(path, "image: Visual Studio 2022\n").is_empty());
+        }
+    }
+
+    #[test]
     fn test_unknown_provider_skips_generic_keys() {
         let yaml = "ref: main\ntemplate: foo\ntask: Bash@3\nimage: alpine:3\n";
         let tasks = scan("some/random.yml", yaml);
@@ -1312,5 +1472,80 @@ jobs:
 
         assert_eq!(results[1].action.0, "actions/checkout");
         assert_eq!(results[1].current_tag.as_deref(), Some("v3"));
+    }
+
+    #[test]
+    fn test_find_tasks_gitlab_includes() {
+        let hash = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let yaml = format!(
+            r#"
+include:
+  - https://example.com/short.yml
+  - /local/path.yml
+  - local: /ci/build.yml
+  - template: Jobs/SAST.gitlab-ci.yml
+  - component: $CI_SERVER_FQDN/group/project/lint@1.0 # keep
+    inputs:
+      project: not/an-include
+  - component: gitlab.com/group/project/own@$CI_COMMIT_SHA
+  - project: group/pinned
+    ref: v1
+    file: /a.yml
+  - {{ project: group/floating, file: /b.yml }}
+  - remote: https://user@example.com:8443/a.yml
+  - remote: "https://example.com/b.yml"
+    integrity: {hash}
+job:
+  trigger:
+    project: group/downstream
+"#
+        );
+        let tasks = scan(".gitlab-ci.yml", &yaml);
+        let found: Vec<_> = tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.key.as_str(),
+                    t.action.0.as_str(),
+                    t.current_tag.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("remote", "https://example.com/short.yml", None),
+                (
+                    "component",
+                    "$CI_SERVER_FQDN/group/project/lint",
+                    Some("1.0")
+                ),
+                ("ref", "group/pinned", Some("v1")),
+                ("project", "group/floating", None),
+                ("remote", "https://user@example.com:8443/a.yml", None),
+                ("remote", "https://example.com/b.yml", Some(hash)),
+            ]
+        );
+        assert_eq!(tasks[1].comment.as_deref(), Some("# keep"));
+    }
+
+    #[test]
+    fn test_find_tasks_gitlab_single_include() {
+        for yaml in [
+            "include: 'https://example.com/a.yml'\n",
+            "include: ['https://example.com/a.yml', '/local.yml']\n",
+            "include:\n  remote: https://example.com/a.yml\n",
+            "include: { remote: 'https://example.com/a.yml' }\n",
+        ] {
+            let tasks = scan(".gitlab/ci/x.yml", yaml);
+            assert_eq!(
+                names(&tasks),
+                vec![("https://example.com/a.yml".into(), None)],
+                "{yaml}"
+            );
+        }
+        // The same keys mean nothing in other CI systems.
+        let yaml = "include:\n  - project: a/b\n  - remote: https://example.com/a.yml\n";
+        assert!(scan(".github/workflows/ci.yml", yaml).is_empty());
     }
 }

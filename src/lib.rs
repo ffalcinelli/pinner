@@ -201,7 +201,11 @@ pub async fn run_with_config<G: RemoteProvider + 'static, R: RegistryProvider + 
             yes: cli.yes,
             dry_run: cli.dry_run,
         })?,
-        Commands::ExportSbom => pipeline.export_sbom(&paths).await?,
+        Commands::ExportSbom => {
+            let gitlab_host = resolver::routing::url_host(&cli.gitlab_url)
+                .unwrap_or_else(|| "gitlab.com".to_string());
+            pipeline.export_sbom(&paths, &gitlab_host).await?
+        }
         Commands::Scan { .. } => pipeline.scan(&paths, cli.yes).await?,
         Commands::PrCreate { message, branch } => {
             let remote = crate::pipeline::pr::PrRemote {
@@ -226,7 +230,7 @@ fn is_vettable_entry(entry: &str) -> bool {
     crate::core::is_hash_ref(entry)
         || entry
             .rsplit_once('@')
-            .is_some_and(|(_, h)| crate::core::is_hash_ref(h))
+            .is_some_and(|(_, h)| crate::core::is_hash_ref(h) || crate::core::is_integrity_hash(h))
 }
 
 /// Builds the disk-cache namespace from the configured provider URLs, so cached
@@ -745,6 +749,16 @@ vetted = [
             .create_async()
             .await;
         let _clean = advisory(sha('3'), r#"{"vulns":[]}"#).create_async().await;
+        // None of the repositories has advisories of its own.
+        let _packages = osv
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJsonString(
+                r#"{"package":{"ecosystem":"GitHub Actions"}}"#.to_string(),
+            ))
+            .with_status(200)
+            .with_body("{}")
+            .create_async()
+            .await;
 
         let dir = tempdir().unwrap();
         let _guard = TestCwdGuard::new(dir.path());

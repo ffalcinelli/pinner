@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 pub mod init;
 pub mod pr;
+mod purl;
 pub mod sbom;
 pub mod scan;
 
@@ -22,6 +23,32 @@ enum CheckKind {
     Osv,
     /// The cosign signature lookup for an image.
     Signature,
+}
+
+/// A pinned reference to check remotely. Findings with equal targets share one check.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CheckTarget {
+    action: String,
+    reference: String,
+    /// The YAML key and version comment, which only matter for pinned commits: they
+    /// decide which advisories apply. `None` for images.
+    commit: Option<(String, Option<String>)>,
+}
+
+impl CheckTarget {
+    fn new(finding: &VerifyFinding) -> Self {
+        let task = &finding.task;
+        let reference = finding.reference().to_string();
+        let commit = crate::core::is_git_sha(&reference).then(|| {
+            let version = task.logical_tag().filter(|t| !crate::core::is_hash_ref(t));
+            (task.key.clone(), version)
+        });
+        Self {
+            action: task.action.to_string(),
+            reference,
+            commit,
+        }
+    }
 }
 
 /// The central orchestration point for the Pinner pipeline.
@@ -182,27 +209,32 @@ impl Pipeline {
         findings: &mut [VerifyFinding],
         strict: bool,
     ) -> Vec<String> {
-        let mut targets: Vec<(String, String)> = findings
+        let mut targets: Vec<CheckTarget> = findings
             .iter()
-            .filter(|f| f.status == VerifyStatus::Pinned && f.task.key != "orbs")
-            .map(|f| (f.task.action.to_string(), f.reference().to_string()))
+            .filter(|f| {
+                f.status == VerifyStatus::Pinned
+                    && !matches!(f.task.key.as_str(), "orbs" | "remote")
+            })
+            .map(CheckTarget::new)
             .collect();
         targets.sort();
         targets.dedup();
 
         type Outcome = Result<Option<(VerifyStatus, Vec<String>)>, CheckKind>;
-        let outcomes: HashMap<(String, String), Outcome> = stream::iter(targets)
-            .map(|(action, reference)| async move {
-                let outcome = self.remote_check(&action, &reference).await;
-                ((action, reference), outcome)
+        let outcomes: HashMap<CheckTarget, Outcome> = stream::iter(targets)
+            .map(|target| async move {
+                let outcome = self.remote_check(&target).await;
+                (target, outcome)
             })
             .buffer_unordered(self.resolver.concurrency.max(1))
             .collect()
             .await;
 
         for f in findings.iter_mut() {
-            let key = (f.task.action.to_string(), f.reference().to_string());
-            if let Some(Ok(Some((status, advisories)))) = outcomes.get(&key) {
+            if f.status != VerifyStatus::Pinned {
+                continue;
+            }
+            if let Some(Ok(Some((status, advisories)))) = outcomes.get(&CheckTarget::new(f)) {
                 f.status = *status;
                 f.advisories = advisories.clone();
             }
@@ -215,9 +247,10 @@ impl Pipeline {
                 Err(CheckKind::Signature) => strict,
                 Ok(_) => false,
             })
-            .map(|((action, reference), _)| format!("{}@{}", action, reference))
+            .map(|(target, _)| format!("{}@{}", target.action, target.reference))
             .collect();
         unchecked.sort();
+        unchecked.dedup();
         unchecked
     }
 
@@ -225,12 +258,12 @@ impl Pipeline {
     /// `None` when the check passes, or which check could not be completed.
     async fn remote_check(
         &self,
-        action: &str,
-        reference: &str,
+        target: &CheckTarget,
     ) -> Result<Option<(VerifyStatus, Vec<String>)>, CheckKind> {
         let quiet = self.patcher.formatter.quiet;
+        let (action, reference) = (target.action.as_str(), target.reference.as_str());
 
-        if !crate::core::is_git_sha(reference) {
+        let Some((key, version)) = &target.commit else {
             let image = action.strip_prefix("docker://").unwrap_or(action);
             return match self
                 .resolver
@@ -253,9 +286,13 @@ impl Pipeline {
                     Err(CheckKind::Signature)
                 }
             };
-        }
+        };
 
-        match self.resolver.assess_commit(reference).await {
+        let assessment = self
+            .resolver
+            .assess_dependency(&action.into(), reference, key, version.as_deref())
+            .await;
+        match assessment {
             Ok(assessment) => {
                 let status = match assessment.verdict {
                     OsvVerdict::Clean => return Ok(None),
@@ -267,7 +304,7 @@ impl Pipeline {
             Err(e) => {
                 if !quiet {
                     eprintln!(
-                        "{} Could not query OSV for {}@{}: {}",
+                        "{} Could not check OSV for {}@{}: {}",
                         "warning:".yellow().bold(),
                         action,
                         reference,
@@ -297,6 +334,14 @@ impl Pipeline {
             return Err(PinnerError::Config(format!(
                 "No occurrences of {} found in the scanned files (the name must match exactly, e.g. actions/checkout)",
                 action
+            )));
+        }
+        if let Some(task) = matching.iter().find(|t| !t.is_rewritable()) {
+            return Err(PinnerError::Config(format!(
+                "GitLab include {} at {}:{} has no version to replace; edit the file to pin it",
+                action,
+                task.path.display(),
+                task.line
             )));
         }
         if let Some(task) = matching

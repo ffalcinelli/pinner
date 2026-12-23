@@ -1,12 +1,13 @@
 use colored::Colorize;
 
 use crate::cli::UpgradeStrategy;
+use crate::core::version::{is_exact_version, parse_relaxed_semver, Applicability};
 use crate::core::{
-    is_full_version, is_git_sha, is_hash_ref, orb_version_matches, DependencyRef, UpdateResult,
-    UpdateTask,
+    is_full_version, is_git_sha, is_hash_ref, is_immutable_ref, orb_version_matches,
+    DependencyName, DependencyRef, UpdateResult, UpdateTask,
 };
 use crate::error::PinnerError;
-use crate::resolver::osv::OsvClient;
+use crate::resolver::osv::{OsvAssessment, OsvClient};
 use crate::resolver::provider::RemoteProvider;
 use crate::resolver::registry::RegistryProvider;
 use futures::stream::{self, StreamExt};
@@ -56,11 +57,69 @@ impl Resolver {
     }
 
     /// Queries OSV for a commit and classifies its advisories.
-    pub async fn assess_commit(
-        &self,
-        commit: &str,
-    ) -> Result<crate::resolver::osv::OsvAssessment, PinnerError> {
+    ///
+    /// OSV indexes GitHub Actions advisories by package, not by commit: use
+    /// [`Self::assess_dependency`] for `uses:` references.
+    pub async fn assess_commit(&self, commit: &str) -> Result<OsvAssessment, PinnerError> {
         self.osv.assess_commit(commit).await
+    }
+
+    /// Assesses a dependency pinned to the commit `sha`.
+    ///
+    /// The commit itself is looked up, and for a GitHub action (`key` is `uses`) so
+    /// are the advisories of its repository, which list affected *versions*. The
+    /// version is the exact release tag on `sha`, or else the version comment
+    /// (`version`). Returns an error if an advisory may apply but the version is not
+    /// known precisely enough to tell: that must not look like a clean result.
+    pub async fn assess_dependency(
+        &self,
+        action: &DependencyName,
+        sha: &str,
+        key: &str,
+        version: Option<&str>,
+    ) -> Result<OsvAssessment, PinnerError> {
+        let mut assessment = self.osv.assess_commit(sha).await?;
+
+        let repository = (key == "uses")
+            .then(|| action.github_repository())
+            .flatten();
+        let Some(repository) = repository else {
+            return Ok(assessment);
+        };
+        let advisories = self.osv.query_package(repository).await?;
+        if advisories.is_empty() {
+            return Ok(assessment);
+        }
+
+        let (tags, tags_error) = match self.remote.tags_for_commit(action, sha, key).await {
+            Ok(tags) => (tags, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let versions = known_versions(&tags, version);
+
+        let mut undecided = Vec::new();
+        for package_advisory in advisories {
+            match package_advisory.applies_to(&versions) {
+                Applicability::Affected => assessment.add(package_advisory.advisory),
+                Applicability::Unknown => undecided.push(package_advisory.advisory.id),
+                Applicability::NotAffected => {}
+            }
+        }
+        if !assessment.advisories.is_empty() {
+            return Ok(assessment);
+        }
+        if let Some(e) = tags_error {
+            return Err(e);
+        }
+        if !undecided.is_empty() {
+            return Err(PinnerError::Api(format!(
+                "cannot tell whether {} applies, because no release tag or exact version \
+                 comment identifies the version of this commit. Add a comment such as \
+                 `# v1.2.3`, or add the reference to `vetted` after reviewing it",
+                undecided.join(", ")
+            )));
+        }
+        Ok(assessment)
     }
 
     /// Resolves a batch of tasks into results.
@@ -165,6 +224,28 @@ impl Resolver {
             return resolve_orb_pin(task, remote.as_ref()).await;
         }
 
+        if !task.is_rewritable() {
+            if task
+                .current_tag
+                .as_deref()
+                .is_some_and(|t| is_immutable_ref(t, &task.key))
+            {
+                return Ok(None);
+            }
+            let missing = if task.key == "project" {
+                "a `ref:` with a commit SHA"
+            } else {
+                "an `integrity:` hash"
+            };
+            return Err(PinnerError::Api(format!(
+                "GitLab include {} at {}:{} cannot be pinned automatically; add {} next to it",
+                task.action,
+                task.path.display(),
+                task.line,
+                missing
+            )));
+        }
+
         if task.is_image() {
             // An image without a tag is pulled as `latest`, so pin exactly that.
             let tag = task.current_tag.as_deref().unwrap_or("latest");
@@ -178,6 +259,13 @@ impl Resolver {
         }
 
         match &task.current_tag {
+            Some(ver) if task.key == "component" && !is_git_sha(ver) => {
+                let version = resolve_component_version(task, ver, remote.as_ref()).await?;
+                let sha = remote
+                    .get_commit_sha(&task.action, &version, &task.key)
+                    .await?;
+                Ok(Some((sha, Some(version))))
+            }
             Some(ver) if !is_git_sha(ver) => {
                 let sha = remote.get_commit_sha(&task.action, ver, &task.key).await?;
                 Ok(Some((sha, Some(ver.clone()))))
@@ -192,6 +280,9 @@ impl Resolver {
         registry: Arc<dyn RegistryProvider>,
         strategy: UpgradeStrategy,
     ) -> Result<Option<(DependencyRef, Option<String>)>, PinnerError> {
+        if !task.is_rewritable() {
+            return Ok(None);
+        }
         let current_tag = task.logical_tag().unwrap_or_default();
 
         if task.key == "orbs" {
@@ -230,6 +321,10 @@ impl Resolver {
     ) -> Result<Option<(DependencyRef, Option<String>)>, PinnerError> {
         let remote = self.remote.as_ref();
 
+        if !task.is_rewritable() {
+            return Ok(None);
+        }
+
         if task.key == "orbs" {
             let tag = remote.get_latest_release(&task.action, &task.key).await?;
             return Ok(Some((DependencyRef::Version(tag.clone()), Some(tag))));
@@ -250,6 +345,28 @@ impl Resolver {
             }
             None => Ok(None),
         }
+    }
+}
+
+/// The versions a commit is known by, most reliable source first: exact release tags
+/// on the commit, an exact version comment, then partial tags and comments.
+///
+/// Moving tags are ignored once an exact one is known: a good commit tagged both
+/// `v1` and `v1.3.2` must not match an advisory about what `v1` once pointed to.
+fn known_versions(tags: &[String], comment: Option<&str>) -> Vec<String> {
+    let exact: Vec<String> = tags
+        .iter()
+        .filter(|t| is_exact_version(t))
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    match comment {
+        Some(c) if is_exact_version(c) => vec![c.to_string()],
+        _ if !tags.is_empty() => tags.to_vec(),
+        Some(c) => vec![c.to_string()],
+        None => Vec::new(),
     }
 }
 
@@ -322,6 +439,42 @@ async fn select_candidate_tag(
         .map(|(t, _)| t))
 }
 
+/// Resolves the version of a GitLab CI/CD component to a tag.
+///
+/// GitLab resolves `~latest`, `1` and `1.2` to the highest matching release, never a
+/// pre-release. Any other version names a tag or branch and is returned as it is.
+async fn resolve_component_version(
+    task: &UpdateTask,
+    version: &str,
+    remote: &dyn RemoteProvider,
+) -> Result<String, PinnerError> {
+    let is_partial = version.split('.').count() <= 2
+        && version
+            .split('.')
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if version != "~latest" && !is_partial {
+        return Ok(version.to_string());
+    }
+    let tags = remote.list_tags(&task.action, &task.key).await?;
+    if tags.iter().any(|t| t == version) {
+        // GitLab prefers a tag with exactly this name over a version range.
+        return Ok(version.to_string());
+    }
+    tags.into_iter()
+        .filter(|t| is_exact_version(t))
+        .filter(|t| version == "~latest" || t.starts_with(&format!("{}.", version)))
+        .filter_map(|t| parse_relaxed_semver(&t).map(|v| (t, v)))
+        .filter(|(_, v)| v.pre.is_empty())
+        .max_by(|a, b| a.1.cmp(&b.1))
+        .map(|(t, _)| t)
+        .ok_or_else(|| {
+            PinnerError::Api(format!(
+                "No release of component {} matches {}",
+                task.action, version
+            ))
+        })
+}
+
 /// Pins a floating orb reference to a full published version.
 ///
 /// Published orb versions are immutable, so `circleci/node@5` is pinned to the
@@ -376,64 +529,6 @@ async fn resolve_orb_pin(
     )))
 }
 
-fn normalize_semver(s: &str) -> String {
-    let s = s.trim_start_matches('v');
-    let parts: Vec<&str> = s.split('.').collect();
-    if parts.is_empty() || parts[0].is_empty() {
-        return s.to_string();
-    }
-    if !parts[0].chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        return s.to_string();
-    }
-
-    if parts.len() == 1 {
-        let part = parts[0];
-        if let Some((num, rest)) = split_numeric_prefix(part) {
-            if rest.is_empty() {
-                format!("{}.0.0", num)
-            } else {
-                format!("{}.0.0{}", num, rest)
-            }
-        } else {
-            s.to_string()
-        }
-    } else if parts.len() == 2 {
-        let major = parts[0];
-        let minor_part = parts[1];
-        if let Some((num, rest)) = split_numeric_prefix(minor_part) {
-            if rest.is_empty() {
-                format!("{}.{}.0", major, num)
-            } else {
-                format!("{}.{}.0{}", major, num, rest)
-            }
-        } else {
-            s.to_string()
-        }
-    } else {
-        s.to_string()
-    }
-}
-
-fn split_numeric_prefix(s: &str) -> Option<(String, String)> {
-    let mut num_end = 0;
-    for c in s.chars() {
-        if c.is_ascii_digit() {
-            num_end += 1;
-        } else {
-            break;
-        }
-    }
-    if num_end > 0 {
-        Some((s[..num_end].to_string(), s[num_end..].to_string()))
-    } else {
-        None
-    }
-}
-
-fn parse_relaxed_semver(s: &str) -> Option<semver::Version> {
-    semver::Version::parse(&normalize_semver(s)).ok()
-}
-
 fn is_newer(new_tag: &str, current_tag: &str) -> bool {
     match (
         parse_relaxed_semver(new_tag),
@@ -449,20 +544,10 @@ fn is_newer(new_tag: &str, current_tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{BranchName, DependencyName};
+    use crate::core::BranchName;
     use crate::resolver::provider::MockRemoteProvider;
     use crate::resolver::registry::MockRegistryProvider;
     use mockall::predicate::{always, eq};
-
-    #[test]
-    fn test_normalize_semver() {
-        assert_eq!(normalize_semver("v3"), "3.0.0");
-        assert_eq!(normalize_semver("3-alpha"), "3.0.0-alpha");
-        assert_eq!(normalize_semver("4.1"), "4.1.0");
-        assert_eq!(normalize_semver("4.1-beta"), "4.1.0-beta");
-        assert_eq!(normalize_semver("v1.2.3"), "1.2.3");
-        assert_eq!(normalize_semver("main"), "main");
-    }
 
     #[test]
     fn test_is_newer() {
@@ -1169,5 +1254,64 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(res, None);
+    }
+
+    #[test]
+    fn test_known_versions_prefers_exact_tags_then_exact_comment() {
+        let v = |tags: &[&str], comment| {
+            let tags: Vec<String> = tags.iter().map(|t| t.to_string()).collect();
+            known_versions(&tags, comment)
+        };
+        assert_eq!(v(&["v1", "v1.3.2"], Some("v1")), vec!["v1.3.2"]);
+        assert_eq!(v(&["v1"], Some("v1.3.2")), vec!["v1.3.2"]);
+        assert_eq!(v(&["v1"], Some("main")), vec!["v1"]);
+        assert_eq!(v(&[], Some("v1")), vec!["v1"]);
+        assert!(v(&[], None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolve_component_versions() {
+        let resolve = |version: &'static str| async move {
+            let mut remote = MockRemoteProvider::new();
+            remote.expect_list_tags().returning(|_, _| {
+                Ok(["1.4.2", "1.10.0", "2.0.0-rc.1", "2", "v0.1", "main"]
+                    .map(String::from)
+                    .to_vec())
+            });
+            let task = UpdateTask {
+                action: "$CI_SERVER_FQDN/g/p/c".into(),
+                key: "component".to_string(),
+                ..Default::default()
+            };
+            resolve_component_version(&task, version, &remote).await
+        };
+        assert_eq!(resolve("~latest").await.unwrap(), "1.10.0");
+        assert_eq!(resolve("1").await.unwrap(), "1.10.0");
+        assert_eq!(resolve("1.4").await.unwrap(), "1.4.2");
+        assert_eq!(resolve("2").await.unwrap(), "2");
+        assert_eq!(resolve("1.4.2").await.unwrap(), "1.4.2");
+        assert_eq!(resolve("main").await.unwrap(), "main");
+        assert!(resolve("3").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_includes_that_cannot_be_rewritten_are_only_reported() {
+        for (key, expected) in [("project", "`ref:`"), ("remote", "`integrity:`")] {
+            let task = UpdateTask {
+                action: "x/y".into(),
+                key: key.to_string(),
+                ..Default::default()
+            };
+            let remote = || Arc::new(MockRemoteProvider::new());
+            let registry = || Arc::new(MockRegistryProvider::new());
+            let err = Resolver::resolve_pin(&task, remote(), registry())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert!(!err.is_fatal());
+            let upgrade =
+                Resolver::resolve_upgrade(&task, remote(), registry(), UpgradeStrategy::Latest);
+            assert_eq!(upgrade.await.unwrap(), None);
+        }
     }
 }

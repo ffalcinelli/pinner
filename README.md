@@ -98,7 +98,7 @@ pinner verify --format markdown
 pinner verify --format junit
 ```
 
-Each dependency is reported as **unpinned**, **compromised** (listed in `compromised`, or an OSV advisory describes a malicious or hijacked release), **vulnerable** (OSV reports ordinary vulnerabilities), **unsigned** (an image without a cosign signature), **not vetted** (`--strict` only), or pinned. Unpinned, compromised, vulnerable and not-vetted dependencies fail verification, and the OSV advisory IDs are shown in every output format. To accept a vulnerable commit after review, add it to `vetted`; vetted references are not re-checked. Unsigned images are a warning because most public images are not signed; they fail only with `--strict`. Signature and OSV checks run only with `--check-osv` (or `check_osv = true`). If an OSV lookup cannot be completed (for example, the network is down), the reference is reported as **unchecked** and verification fails, because a check that did not run must not look like a passing one. With `--strict`, the same applies to image signature lookups. Values that the CI system templates at run time, such as `${{ matrix.image }}`, are skipped.
+Each dependency is reported as **unpinned**, **compromised** (listed in `compromised`, or an OSV advisory describes a malicious or hijacked release), **vulnerable** (OSV reports ordinary vulnerabilities), **unsigned** (an image without a cosign signature), **not vetted** (`--strict` only), or pinned. Unpinned, compromised, vulnerable and not-vetted dependencies fail verification, and the OSV advisory IDs are shown in every output format. For GitHub actions, OSV advisories name the affected *versions* of a repository, so pinner works out the version of the pinned commit: from the exact release tag on it, or else from the version comment (`# v4.1.3`). If an advisory may apply but the version is not known precisely enough (for example an untagged commit commented `# v4`), the reference is **unchecked** and verification fails. To accept a vulnerable, compromised or undecidable commit after review, add it to `vetted`; vetted references are not re-checked. `--check-osv` sends commit hashes and the `owner/repo` names of the actions you use to OSV. Unsigned images are a warning because most public images are not signed; they fail only with `--strict`. Signatures are found wherever cosign stores them (the `.sig` tag, or OCI referrers as used by cosign 3), but pinner only checks that one exists: use `cosign verify` to validate who signed the image. Signature and OSV checks run only with `--check-osv` (or `check_osv = true`). If an OSV lookup cannot be completed (for example, the network is down), the reference is reported as **unchecked** and verification fails, because a check that did not run must not look like a passing one. With `--strict`, the same applies to image signature lookups. Values that the CI system templates at run time, such as `${{ matrix.image }}`, are skipped.
 
 `verify` exits with status `1` when dependencies fail verification, and `2` when pinner itself could not run (invalid configuration, a missing path, network or I/O errors). CI can tell the two apart.
 
@@ -125,7 +125,7 @@ pinner init
 ```
 
 ### 7. Export SBOM
-Generate a Software Bill of Materials for your CI dependencies.
+Generate a CycloneDX Software Bill of Materials for your CI dependencies. Each distinct dependency is listed once, with a [package URL](https://github.com/package-url/purl-spec) where one is defined for its kind: `pkg:github`, `pkg:bitbucket`, `pkg:oci` for images, and `pkg:git/<host>/…` for GitLab, Codeberg and self-hosted repositories. CircleCI orbs, Azure tasks and GitLab remote files have none.
 ```bash
 pinner export-sbom
 ```
@@ -139,7 +139,7 @@ pinner pr-create --branch pinner/pin-dependencies --message "security: pin depen
 ```
 
 ### 9. Security Scan
-Audits your dependencies for vulnerabilities. It queries the OpenSSF OSV database for both current hashes and proposed upgrade candidates, and executes Sigstore/Cosign provenance and signature verification for OCI container images. It presents an interactive report and updates your vetted whitelist or compromised blacklist. It classifies references exactly like `verify --check-osv`: entries in your `compromised` list are reported as compromised, OSV advisories for malicious or hijacked releases (including `MAL-` IDs) are compromised, and other advisories are vulnerable. Only clean references are offered for vetting, and only compromised ones are offered for blacklisting; vulnerable ones are left for you to review. Unsigned images are listed in their own section and are never added to either list. A reference whose OSV or registry lookup fails is reported as a warning and is not vetted. `.pinner.toml` is edited in place, so your comments and settings are kept; a project configured with `.pinner.yaml` gets the entries printed instead. `--dry-run` prints the entries without writing anything. `scan` exits with status `1` when compromised dependencies are found.
+Audits your dependencies for vulnerabilities. It queries the OpenSSF OSV database for both current hashes and proposed upgrade candidates, and checks that OCI container images carry a cosign signature. It presents an interactive report and updates your vetted whitelist or compromised blacklist. It classifies references exactly like `verify --check-osv`: entries in your `compromised` list are reported as compromised, OSV advisories for malicious or hijacked releases (including `MAL-` IDs) are compromised, and other advisories are vulnerable. Only clean references are offered for vetting, and only compromised ones are offered for blacklisting; vulnerable ones are left for you to review. Unsigned images are listed in their own section and are never added to either list. A reference whose OSV or registry lookup fails is reported as a warning and is not vetted. `.pinner.toml` is edited in place, so your comments and settings are kept; a project configured with `.pinner.yaml` gets the entries printed instead. `--dry-run` prints the entries without writing anything. `scan` exits with status `1` when compromised dependencies are found.
 ```bash
 # Scan workflows and interactively update your .pinner.toml config
 pinner scan
@@ -267,7 +267,7 @@ Pinner supports multiple CI/CD and git hosting platforms:
 | Forge / Platform | Syntax Examples | Env Var for Token |
 |-------|---------|-------------------|
 | GitHub | `actions/checkout@v4` | `GITHUB_TOKEN` |
-| GitLab | `include: project: 'org/repo'` | `GITLAB_TOKEN` |
+| GitLab | `include:` with `project`, `component` or `remote` | `GITLAB_TOKEN` |
 | Bitbucket | `pipe: atlassian/aws-s3-deploy:1.0.0` | `BITBUCKET_TOKEN` |
 | Forgejo/Gitea | `uses: https://codeberg.org/owner/action@v1` | `FORGEJO_TOKEN` |
 | **Tekton Pipelines** | `bundle: gcr.io/tekton-catalog/git-clone:0.1` | (Public bundles only) |
@@ -275,6 +275,8 @@ Pinner supports multiple CI/CD and git hosting platforms:
 | **Azure Pipelines** | `task: NodeTool@0` (reported, not pinned) | — |
 | **AWS ECR** | `image: <acc>.dkr.ecr.<reg>.amazonaws.com/repo:v1` | `PINNER_OCI_PASSWORD` |
 | **CircleCI** | `image: cimg/node:16`, `orbs: node: circleci/node@5` | `CIRCLECI_TOKEN` |
+
+GitLab `project:` includes without a `ref`, and `remote:` includes without an `integrity: sha256-…` hash, are reported by `verify` but must be fixed by hand, because pinning them means adding a key. Files included with `local:` are not followed: pass them with `-w` (e.g. `-w .gitlab-ci.yml -w .gitlab/`). For self-hosted instances, set `--gitlab-url`, which is also what `$CI_SERVER_FQDN` stands for.
 
 Short `uses: owner/repo@v1` references in Forgejo/Gitea workflows are resolved on GitHub: Forgejo and Gitea runners fetch them from GitHub or a faithful mirror, so the commit SHAs match. References with an explicit host, such as `https://codeberg.org/owner/repo@v1`, are resolved on that host; the hosts of `--forgejo-url`, `--gitlab-url` and `--bitbucket-url` are recognized as well.
 

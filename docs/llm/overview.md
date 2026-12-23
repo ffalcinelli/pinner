@@ -39,7 +39,7 @@ These models represent the pure domain of the project and are decoupled from sid
 
 *   **`DependencyName`** (`src/core/dependency.rs`): Represents the repository or image namespace (e.g., `actions/checkout` or `library/ubuntu`).
 *   **`DependencyRef`** (`src/core/dependency.rs`): Represents an immutable commit SHA-1 or a container registry image digest (sha256).
-*   **`CiProvider`** (`src/core/dependency.rs`): Enum for CI platforms (`GitHub`, `GitLab`, `Forgejo`, `Gitea`, `Bitbucket`, `CircleCI`, `AzureDevOps`, `AwsCodeBuild`, `Tekton`, `Kubernetes`, etc.).
+*   **`CiProvider`** (`src/core/dependency.rs`): Enum for CI platforms (`GitHub`, `GitLab`, `Forgejo`, `Gitea`, `Bitbucket`, `CircleCI`, `AzureDevOps`, `AwsCodeBuild`, `Tekton`, `Kubernetes`, `AppVeyor`, etc.).
 *   **`UpdateTask`** (`src/core/update.rs`): Extracted location containing file path, byte offsets (`start`, `end`), line/column numbers, current tag, trailing comments, preceding block/header comments (`preceding_comments`), CI provider, and the matching YAML key (`uses`, `image`, etc.).
 *   **`UpdateResult`** (`src/core/update.rs`): Struct containing the original task, the resolved immutable `DependencyRef` (SHA), and the new version tag (to be put in comments).
 
@@ -61,11 +61,13 @@ src/
 │   ├── scan.rs        # scan: OSV/provenance report and .pinner.toml updates (toml_edit).
 │   ├── init.rs        # init and install-hook.
 │   ├── sbom.rs        # export-sbom (CycloneDX).
+│   ├── purl.rs        # Package URLs for the SBOM.
 │   └── pr.rs          # pr-create: git branch/commit/push and the PR/MR API call.
 ├── core/              # Domain Layer: Pure logic and core domain structures.
 │   ├── mod.rs
 │   ├── dependency.rs  # Domain types for dependencies, references, CI providers, SHA/digest helpers.
-│   └── update.rs      # Structures representing scan/resolution targets.
+│   ├── update.rs      # Structures representing scan/resolution targets.
+│   └── version.rs     # Relaxed version parsing and OSV range matching.
 ├── scanner/           # Scanning Layer: Traverses directories and parses syntax trees.
 │   ├── mod.rs
 │   ├── walker.rs      # File system traversal (ignore crate) with parallel parsing (rayon).

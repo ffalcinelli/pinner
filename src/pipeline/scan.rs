@@ -22,6 +22,17 @@ enum ScanVerdict {
     Unsigned,
 }
 
+/// A reference to classify: the one in use, or its upgrade candidate.
+struct ScanTarget {
+    action: String,
+    /// YAML key the dependency is declared under.
+    key: String,
+    sha: String,
+    tag: Option<String>,
+    /// See [`ScanEntry::candidate`].
+    candidate: String,
+}
+
 /// A scanned dependency reference (the one in use, or its upgrade candidate).
 struct ScanEntry {
     action: String,
@@ -121,30 +132,32 @@ impl Pipeline {
                 let cand_sha = cand_ref.to_string();
                 if cand_sha != res.new_sha.to_string() {
                     // An upgrade candidate has no candidate of its own.
-                    scan_targets.push((
-                        res.action.to_string(),
-                        cand_sha,
-                        cand_tag,
-                        "None".to_string(),
-                    ));
+                    scan_targets.push(ScanTarget {
+                        action: res.action.to_string(),
+                        key: res.task.key.clone(),
+                        sha: cand_sha,
+                        tag: cand_tag,
+                        candidate: "None".to_string(),
+                    });
                 }
             }
 
-            scan_targets.push((
-                res.action.to_string(),
-                res.new_sha.to_string(),
-                res.new_tag,
-                upgrade_cand_str,
-            ));
+            scan_targets.push(ScanTarget {
+                action: res.action.to_string(),
+                key: res.task.key,
+                sha: res.new_sha.to_string(),
+                tag: res.new_tag,
+                candidate: upgrade_cand_str,
+            });
         }
 
         // De-duplicate scan targets by (action, sha) to avoid redundant requests
         let mut seen = std::collections::HashSet::new();
-        scan_targets.retain(|(action, sha, _, _)| seen.insert((action.clone(), sha.clone())));
+        scan_targets.retain(|t| seen.insert((t.action.clone(), t.sha.clone())));
 
         // Pass 2: classify every target.
         let outcomes: Vec<_> = stream::iter(scan_targets)
-            .map(|(action, sha, tag, candidate)| self.scan_target(action, sha, tag, candidate))
+            .map(|target| self.scan_target(target))
             .buffer_unordered(concurrency)
             .collect()
             .await;
@@ -340,15 +353,17 @@ impl Pipeline {
 
     /// Classifies one reference the same way `verify --check-osv` does: references in
     /// the configured compromised list are compromised, commits are classified with
-    /// the shared OSV assessment, and images are checked for a cosign signature. Lookup failures are returned as warning messages so the
-    /// reference is neither vetted nor blacklisted on incomplete information.
-    async fn scan_target(
-        &self,
-        action: String,
-        sha: String,
-        tag: Option<String>,
-        candidate: String,
-    ) -> Result<(ScanVerdict, ScanEntry), String> {
+    /// the shared OSV assessment, and images are checked for a cosign signature. Lookup
+    /// failures are returned as warning messages so the reference is neither vetted nor
+    /// blacklisted on incomplete information.
+    async fn scan_target(&self, target: ScanTarget) -> Result<(ScanVerdict, ScanEntry), String> {
+        let ScanTarget {
+            action,
+            key,
+            sha,
+            tag,
+            candidate,
+        } = target;
         let mut entry = ScanEntry {
             tag: tag.filter(|t| !is_hash_ref(t)),
             action,
@@ -391,12 +406,21 @@ impl Pipeline {
             };
         }
 
-        let assessment = self.resolver.assess_commit(&entry.sha).await.map_err(|e| {
-            format!(
-                "Could not query OSV for {}@{}: {}",
-                entry.action, entry.sha, e
+        let assessment = self
+            .resolver
+            .assess_dependency(
+                &entry.action.as_str().into(),
+                &entry.sha,
+                &key,
+                entry.tag.as_deref(),
             )
-        })?;
+            .await
+            .map_err(|e| {
+                format!(
+                    "Could not check OSV for {}@{}: {}",
+                    entry.action, entry.sha, e
+                )
+            })?;
         entry.advisories = assessment
             .advisories
             .into_iter()
